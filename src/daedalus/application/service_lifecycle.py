@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import os
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -13,6 +12,7 @@ from pathlib import Path
 from daedalus.domain.canonical import digest_of
 from daedalus.domain.ids import new_id, utc_now
 from daedalus.errors import DaedalusError
+from daedalus.infrastructure.knowledge import atomic_json
 from daedalus.infrastructure.redact import redact_text
 
 _STOP: ContextVar[threading.Event | None] = ContextVar("service_stop", default=None)
@@ -32,20 +32,6 @@ def cooperative_stop(signal: threading.Event):
 def stop_requested() -> bool:
     signal = _STOP.get()
     return signal is not None and signal.is_set()
-
-
-def atomic_json(path: Path, value: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + "." + new_id("write"))
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(descriptor, "w") as output:
-            json.dump(value, output, ensure_ascii=False, allow_nan=False)
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def checkpoint(store, run_id: str) -> dict:

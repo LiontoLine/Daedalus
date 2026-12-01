@@ -4,19 +4,68 @@
 <div class="workflow-shell">
   <aside class="task-sidebar" aria-label="任务侧栏">
     <div class="task-sidebar-top">
-      <button type="button" id="workflow-new" class="task-new"><span aria-hidden="true">＋</span> 新建任务</button>
+      <button type="button" id="workflow-new" class="task-new"><span class="task-new-icon" aria-hidden="true">＋</span> 新建对话</button>
       <button type="button" id="history-toggle" class="ghost small" aria-controls="history-panel" aria-expanded="true">历史任务</button>
     </div>
     <div id="history-panel">
       <div class="history-heading"><h2>历史任务</h2><span id="history-count" class="muted"></span></div>
-      <input type="search" id="history-search" aria-label="搜索历史任务" placeholder="搜索任务…" />
+      <div class="history-search-wrap">
+        <svg class="history-search-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <circle cx="7.2" cy="7.2" r="4.8" stroke="currentColor" stroke-width="1.4"/>
+          <path d="M11 11L14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+        </svg>
+        <input type="search" id="history-search" aria-label="搜索历史任务" placeholder="搜索历史任务…" />
+      </div>
       <nav id="workflow-history" class="task-history" aria-label="历史任务"><p class="muted">正在读取任务…</p></nav>
       <a class="history-all" href="/runs">查看全部任务 <span aria-hidden="true">↗</span></a>
     </div>
   </aside>
   <div class="workflow-content">
   <header class="workflow-heading">
-    <div><span id="workflow-context" class="eyebrow">任务 / 新对话</span><h1 id="workflow-title">从一个目标开始</h1><p id="workflow-subtitle" class="muted">告诉 Daedalus 想改什么，再确认执行计划。</p><div id="run-note" class="run-note muted"></div></div>
+    <div class="workflow-hero-inner">
+      <div class="daedalus-hero-art" aria-hidden="true">
+        <svg class="daedalus-emblem" viewBox="0 0 120 120" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="hero-wing-grad" x1="16" y1="16" x2="104" y2="104" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#8cb0ff" />
+              <stop offset="52%" stop-color="#69d9bc" />
+              <stop offset="100%" stop-color="#f0bb58" />
+            </linearGradient>
+            <radialGradient id="hero-core-glow" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stop-color="#7c9cff" stop-opacity="0.32" />
+              <stop offset="65%" stop-color="#69d9bc" stop-opacity="0.08" />
+              <stop offset="100%" stop-color="#0d1017" stop-opacity="0" />
+            </radialGradient>
+          </defs>
+          <circle cx="60" cy="60" r="54" fill="url(#hero-core-glow)" />
+          <circle cx="60" cy="60" r="47" stroke="#2c3750" stroke-width="1" stroke-dasharray="3 5" />
+          <circle cx="60" cy="60" r="39" stroke="#232c40" stroke-width="1" />
+          <!-- Precision blueprint corner ticks -->
+          <path d="M60 7V14M60 106V113M7 60H14M106 60H113" stroke="#47597d" stroke-width="1.4" stroke-linecap="round" />
+          <!-- Forged Labyrinth Wings -->
+          <path d="M26 52L46 38L54 46L34 60L54 74L46 82L26 68V52Z" fill="#182236" stroke="url(#hero-wing-grad)" stroke-width="1.6" stroke-linejoin="round" />
+          <path d="M94 52L74 38L66 46L86 60L66 74L74 82L94 68V52Z" fill="#182236" stroke="url(#hero-wing-grad)" stroke-width="1.6" stroke-linejoin="round" />
+          <!-- Central Deterministic Prism & Compass -->
+          <path d="M60 28L80 60L60 92L40 60L60 28Z" fill="#121826" stroke="url(#hero-wing-grad)" stroke-width="1.9" stroke-linejoin="round" />
+          <path d="M60 40L71 60L60 80L49 60L60 40Z" stroke="#9ab8ff" stroke-opacity="0.65" stroke-width="1.2" stroke-linejoin="round" />
+          <path d="M54 60.5L58.5 65L67 55.5" stroke="#69d9bc" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+          <!-- Pixel / craft sparks inspired by terminal tools -->
+          <rect x="20" y="26" width="3.5" height="3.5" rx="0.8" fill="#8cb0ff" opacity="0.85" />
+          <rect x="96" y="28" width="3.5" height="3.5" rx="0.8" fill="#f0bb58" opacity="0.85" />
+          <rect x="92" y="88" width="3" height="3" rx="0.8" fill="#69d9bc" opacity="0.75" />
+          <rect x="24" y="86" width="3" height="3" rx="0.8" fill="#8cb0ff" opacity="0.6" />
+        </svg>
+        <div class="daedalus-hero-pills">
+          <span class="hero-pill"><i class="hero-pill-dot blue"></i>Tri-Spec 契约</span>
+          <span class="hero-pill"><i class="hero-pill-dot mint"></i>Worktree 隔离</span>
+          <span class="hero-pill"><i class="hero-pill-dot gold"></i>双层确定性门禁</span>
+        </div>
+      </div>
+      <span id="workflow-context" class="eyebrow">任务 / 新对话</span>
+      <h1 id="workflow-title">从一个目标开始</h1>
+      <p id="workflow-subtitle" class="muted">告诉 Daedalus 想改什么，确认边界与计划后在隔离沙箱中可靠交付。</p>
+      <div id="run-note" class="run-note muted"></div>
+    </div>
     <div class="workflow-controls" id="workflow-controls" hidden><label class="live-switch"><input id="auto-refresh" type="checkbox" checked /><span class="live-dot"></span>实时</label><button type="button" id="refresh" class="ghost icon-button" aria-label="刷新任务" title="刷新">↻</button></div>
   </header>
   <nav class="workflow-progress" id="workflow-views" aria-label="任务视图" hidden>

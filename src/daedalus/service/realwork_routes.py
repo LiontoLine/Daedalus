@@ -1,26 +1,45 @@
 """API-only, bounded upstream evaluation; no reads launch or resume work."""
 from __future__ import annotations
 
-import json
 import hashlib
-import io
-import re
+import json
 import threading
-import zipfile
 from types import SimpleNamespace
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from daedalus.application.realwork import DATA, catalog, run_realwork
 from daedalus.application.service_lifecycle import stop_requested
 from daedalus.domain.ids import new_id, utc_now
-from daedalus.errors import DaedalusError
 from daedalus.infrastructure.knowledge import atomic_json
-from daedalus.infrastructure.git_sandbox import _git
-from daedalus.infrastructure.redact import redact_text
+from daedalus.service.job_dispatch import submit_job_receipt
+from daedalus.service.realwork_history_routes import (
+    read_realwork_receipt,
+    realwork_history_router,
+    realwork_job_directory,
+)
+
+
+def _build_realwork_executor(target, row, run_study):
+    def execute():
+        row.update(status="RUNNING", started_at=utc_now())
+        atomic_json(target / "job.json", row)
+        try:
+            report = run_study()
+            row.update(
+                status=report["status"],
+                series_reported_tokens=report["series_reported_tokens"],
+                series_logical_calls=report["series_logical_calls"],
+            )
+        except Exception as error:  # noqa: BLE001 - durable study error receipt
+            row.update(status="ERROR", error_type=type(error).__name__)
+        row["finished_at"] = utc_now()
+        atomic_json(target / "job.json", row)
+        return SimpleNamespace(status=row["status"])
+
+    return execute
 
 
 class RealworkRequest(BaseModel):
@@ -55,34 +74,17 @@ class FreshValidationRequest(BaseModel):
     plan_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
-def realwork_router(state):
+def realwork_execution_router(state):
+    """Explicit opt-in research execution routes backed by private upstream data."""
     router = APIRouter()
     root = state.settings.workspace.root_path / "realwork-evaluations"
     lock = threading.Lock()
 
     def directory(job_id):
-        if not re.fullmatch(r"realwork_[A-Za-z0-9_]+", job_id):
-            raise HTTPException(404, "evaluation not found")
-        return root / job_id
+        return realwork_job_directory(root, job_id)
 
     def receipt(job_id):
-        target = directory(job_id)
-        if not (target/"job.json").exists():
-            raise HTTPException(404, "evaluation not found")
-        row = json.loads((target/"job.json").read_text())
-        if row["status"] in {"QUEUED", "RUNNING"} and row["session_id"] != state.lifecycle.session_id:
-            row.update(status="INTERRUPTED", automatic_resume=False)
-        for name in ("progress", "report", "series-usage"):
-            path = target/"results"/(name+".json")
-            if path.exists():
-                row[name] = json.loads(path.read_text())
-        return row
-
-    @router.get("/api/realwork-evaluations")
-    def list_jobs():
-        return {"cases":[{"case":r["case"], "targets":r["targets"]} for r in catalog()],
-                "jobs":[json.loads(p.read_text()) for p in sorted(root.glob("realwork_*/job.json"))],
-                "scope":"native-host upstream issue adaptation; oracle-localized; no official SWE-bench score"}
+        return read_realwork_receipt(root, state.lifecycle.session_id, job_id)
 
     @router.post("/api/realwork-evaluations", status_code=202)
     def start(request: RealworkRequest):
@@ -105,35 +107,14 @@ def realwork_router(state):
             row = {"job_id":job_id, "status":"QUEUED", "session_id":state.lifecycle.session_id,
                    "created_at":utc_now(), "automatic_resume":False,
                    "request":request.model_dump(), "planned_trials":3*len(catalog())}
-            atomic_json(target/"job.json",row)
-            response = dict(row)
-
-            def execute():
-                row.update(status="RUNNING",started_at=utc_now())
-                atomic_json(target/"job.json",row)
-                try:
-                    report = run_realwork(target/"results",client,
-                        stop_requested=lambda:stop_requested() or (target/"cancel.json").exists(),
-                        max_tokens=request.max_tokens,max_calls=request.max_calls)
-                    row.update(status=report["status"],series_reported_tokens=report["series_reported_tokens"],
-                               series_logical_calls=report["series_logical_calls"])
-                except Exception as error:
-                    row.update(status="ERROR",error_type=type(error).__name__)
-                row["finished_at"] = utc_now()
-                atomic_json(target/"job.json",row)
-                return SimpleNamespace(status=row["status"])
-
-            try:
-                state.dispatcher.submit(job_id,str(target),execute)
-            except DaedalusError:
-                row.update(status="ADMISSION_FAILED",finished_at=utc_now())
-                atomic_json(target/"job.json",row)
-                raise
-            return response
-
-    @router.get("/api/realwork-evaluations/{job_id}")
-    def view(job_id:str):
-        return receipt(job_id)
+            execute = _build_realwork_executor(
+                target, row, lambda: run_realwork(
+                    target/"results", client,
+                    stop_requested=lambda: stop_requested() or (target/"cancel.json").exists(),
+                    max_tokens=request.max_tokens, max_calls=request.max_calls,
+                ),
+            )
+            return submit_job_receipt(state.dispatcher, job_id, target, row, execute)
 
     @router.post("/api/realwork-optimization", status_code=202)
     def optimize(request: RealworkRequest):
@@ -166,31 +147,14 @@ def realwork_router(state):
                    "session_id":state.lifecycle.session_id, "created_at":utc_now(),
                    "automatic_resume":False, "planned_trials":2*len(cases),
                    "request":request.model_dump(), "max_cost_upper_cny":0.65}
-            atomic_json(target/"job.json", row)
-            response = dict(row)
-
-            def execute():
-                row.update(status="RUNNING", started_at=utc_now())
-                atomic_json(target/"job.json", row)
-                try:
-                    report = run_realwork(target/"results", client, optimization=True,
-                        max_tokens=request.max_tokens, max_calls=min(112, request.max_calls),
-                        stop_requested=lambda:stop_requested() or (target/"cancel.json").exists())
-                    row.update(status=report["status"], series_reported_tokens=report["series_reported_tokens"],
-                               series_logical_calls=report["series_logical_calls"])
-                except Exception as error:
-                    row.update(status="ERROR", error_type=type(error).__name__)
-                row["finished_at"] = utc_now()
-                atomic_json(target/"job.json", row)
-                return SimpleNamespace(status=row["status"])
-
-            try:
-                state.dispatcher.submit(job_id, str(target), execute)
-            except DaedalusError:
-                row.update(status="ADMISSION_FAILED", finished_at=utc_now())
-                atomic_json(target/"job.json", row)
-                raise
-            return response
+            execute = _build_realwork_executor(
+                target, row, lambda: run_realwork(
+                    target/"results", client, optimization=True,
+                    max_tokens=request.max_tokens, max_calls=min(112, request.max_calls),
+                    stop_requested=lambda: stop_requested() or (target/"cancel.json").exists(),
+                ),
+            )
+            return submit_job_receipt(state.dispatcher, job_id, target, row, execute)
 
     @router.post("/api/realwork-evaluations/remaining",status_code=202)
     def remaining(request:RealworkRequest):
@@ -227,31 +191,14 @@ def realwork_router(state):
             row={"job_id":job_id,"status":"QUEUED","session_id":state.lifecycle.session_id,
                  "created_at":utc_now(),"automatic_resume":False,"planned_trials":len(keys),
                  "continuation_of":prior["job_id"],"budget_context":context}
-            atomic_json(target/"job.json",row)
-            response=dict(row)
-
-            def execute():
-                row.update(status="RUNNING",started_at=utc_now())
-                atomic_json(target/"job.json",row)
-                try:
-                    report=run_realwork(target/"results",client,
-                        stop_requested=lambda:stop_requested() or (target/"cancel.json").exists(),
-                        max_tokens=1000000,max_calls=240-len(calls),continuation=context)
-                    row.update(status=report["status"],series_reported_tokens=report["series_reported_tokens"],
-                               series_logical_calls=report["series_logical_calls"])
-                except Exception as error:
-                    row.update(status="ERROR",error_type=type(error).__name__)
-                row["finished_at"]=utc_now()
-                atomic_json(target/"job.json",row)
-                return SimpleNamespace(status=row["status"])
-
-            try:
-                state.dispatcher.submit(job_id,str(target),execute)
-            except DaedalusError:
-                row.update(status="ADMISSION_FAILED",finished_at=utc_now())
-                atomic_json(target/"job.json",row)
-                raise
-            return response
+            execute = _build_realwork_executor(
+                target, row, lambda: run_realwork(
+                    target/"results", client,
+                    stop_requested=lambda: stop_requested() or (target/"cancel.json").exists(),
+                    max_tokens=1000000, max_calls=240-len(calls), continuation=context,
+                ),
+            )
+            return submit_job_receipt(state.dispatcher, job_id, target, row, execute)
 
     @router.post("/api/realwork-contract-check", status_code=202)
     def contract_check(request: RealworkRequest):
@@ -300,31 +247,14 @@ def realwork_router(state):
             row = {"job_id":job_id,"study":"contract-smoke-v1","status":"QUEUED",
                    "session_id":state.lifecycle.session_id,"created_at":utc_now(),
                    "automatic_resume":False,"planned_trials":len(cases),"budget_context":context}
-            atomic_json(target/"job.json",row)
-            response = dict(row)
-
-            def execute():
-                row.update(status="RUNNING",started_at=utc_now())
-                atomic_json(target/"job.json",row)
-                try:
-                    report = run_realwork(target/"results",client,contract_smoke=context,
-                        max_tokens=min(request.max_tokens,60000),max_calls=min(request.max_calls,12),
-                        stop_requested=lambda:stop_requested() or (target/"cancel.json").exists())
-                    row.update(status=report["status"],series_reported_tokens=report["series_reported_tokens"],
-                               series_logical_calls=report["series_logical_calls"])
-                except Exception as error:
-                    row.update(status="ERROR",error_type=type(error).__name__)
-                row["finished_at"] = utc_now()
-                atomic_json(target/"job.json",row)
-                return SimpleNamespace(status=row["status"])
-
-            try:
-                state.dispatcher.submit(job_id,str(target),execute)
-            except DaedalusError:
-                row.update(status="ADMISSION_FAILED",finished_at=utc_now())
-                atomic_json(target/"job.json",row)
-                raise
-            return response
+            execute = _build_realwork_executor(
+                target, row, lambda: run_realwork(
+                    target/"results", client, contract_smoke=context,
+                    max_tokens=min(request.max_tokens, 60000), max_calls=min(request.max_calls, 12),
+                    stop_requested=lambda: stop_requested() or (target/"cancel.json").exists(),
+                ),
+            )
+            return submit_job_receipt(state.dispatcher, job_id, target, row, execute)
 
     @router.post("/api/realwork-cycle", status_code=202)
     def capability_cycle(request: CapabilityCycleRequest):
@@ -443,31 +373,14 @@ def realwork_router(state):
                    "planned_case_ids":sorted(identities),"batch_index":request.batch_index,
                    "phase":batch["phase"],"plan_sha256":digest,
                    "budget_context":context["monetary_admission"]}
-            atomic_json(target/"job.json",row)
-            response = dict(row)
-
-            def execute():
-                row.update(status="RUNNING",started_at=utc_now())
-                atomic_json(target/"job.json",row)
-                try:
-                    report = run_realwork(target/"results",client,cycle=context,
-                        max_tokens=request.max_tokens,max_calls=request.max_calls,
-                        stop_requested=lambda:stop_requested() or (target/"cancel.json").exists())
-                    row.update(status=report["status"],series_reported_tokens=report["series_reported_tokens"],
-                               series_logical_calls=report["series_logical_calls"])
-                except Exception as error:
-                    row.update(status="ERROR",error_type=type(error).__name__)
-                row["finished_at"] = utc_now()
-                atomic_json(target/"job.json",row)
-                return SimpleNamespace(status=row["status"])
-
-            try:
-                state.dispatcher.submit(job_id,str(target),execute)
-            except DaedalusError:
-                row.update(status="ADMISSION_FAILED",finished_at=utc_now())
-                atomic_json(target/"job.json",row)
-                raise
-            return response
+            execute = _build_realwork_executor(
+                target, row, lambda: run_realwork(
+                    target/"results", client, cycle=context,
+                    max_tokens=request.max_tokens, max_calls=request.max_calls,
+                    stop_requested=lambda: stop_requested() or (target/"cancel.json").exists(),
+                ),
+            )
+            return submit_job_receipt(state.dispatcher, job_id, target, row, execute)
 
     @router.post("/api/realwork-development-replays", status_code=202)
     def development_replay(request: DevelopmentReplayRequest):
@@ -508,33 +421,14 @@ def realwork_router(state):
             # Persist consumption before dispatch, including failed/canceled admissions.
             atomic_json(marker, {"plan_sha256": request.plan_sha256, "job_id": job_id,
                                  "admitted_at": row["created_at"], "automatic_resume": False})
-            atomic_json(target / "job.json", row)
-            response = dict(row)
-
-            def execute():
-                row.update(status="RUNNING", started_at=utc_now())
-                atomic_json(target / "job.json", row)
-                try:
-                    report = run_realwork(
-                        target / "results", client, replay=context,
-                        max_tokens=request.max_tokens, max_calls=request.max_calls,
-                        stop_requested=lambda: stop_requested() or (target / "cancel.json").exists())
-                    row.update(status=report["status"],
-                               series_reported_tokens=report["series_reported_tokens"],
-                               series_logical_calls=report["series_logical_calls"])
-                except Exception as error:
-                    row.update(status="ERROR", error_type=type(error).__name__)
-                row["finished_at"] = utc_now()
-                atomic_json(target / "job.json", row)
-                return SimpleNamespace(status=row["status"])
-
-            try:
-                state.dispatcher.submit(job_id, str(target), execute)
-            except DaedalusError:
-                row.update(status="ADMISSION_FAILED", finished_at=utc_now())
-                atomic_json(target / "job.json", row)
-                raise
-            return response
+            execute = _build_realwork_executor(
+                target, row, lambda: run_realwork(
+                    target / "results", client, replay=context,
+                    max_tokens=request.max_tokens, max_calls=request.max_calls,
+                    stop_requested=lambda: stop_requested() or (target / "cancel.json").exists(),
+                ),
+            )
+            return submit_job_receipt(state.dispatcher, job_id, target, row, execute)
 
     @router.post("/api/realwork-validation-batches", status_code=202)
     def fresh_validation(request: FreshValidationRequest):
@@ -573,106 +467,35 @@ def realwork_router(state):
             }
             atomic_json(marker, {"plan_sha256": request.plan_sha256, "job_id": job_id,
                                  "admitted_at": row["created_at"], "automatic_resume": False})
-            atomic_json(target / "job.json", row)
-            response = dict(row)
+            execute = _build_realwork_executor(
+                target, row, lambda: run_realwork(
+                    target / "results", client, cycle=context,
+                    max_tokens=2 * VALIDATION_CASES * VALIDATION_ARM_TOKENS,
+                    max_calls=2 * VALIDATION_CASES * VALIDATION_ARM_CALLS,
+                    stop_requested=lambda: stop_requested() or (target / "cancel.json").exists(),
+                ),
+            )
+            return submit_job_receipt(state.dispatcher, job_id, target, row, execute)
 
-            def execute():
-                row.update(status="RUNNING", started_at=utc_now())
-                atomic_json(target / "job.json", row)
-                try:
-                    report = run_realwork(
-                        target / "results", client, cycle=context,
-                        max_tokens=2 * VALIDATION_CASES * VALIDATION_ARM_TOKENS,
-                        max_calls=2 * VALIDATION_CASES * VALIDATION_ARM_CALLS,
-                        stop_requested=lambda: stop_requested() or (target / "cancel.json").exists())
-                    row.update(status=report["status"],
-                               series_reported_tokens=report["series_reported_tokens"],
-                               series_logical_calls=report["series_logical_calls"])
-                except Exception as error:
-                    row.update(status="ERROR", error_type=type(error).__name__)
-                row["finished_at"] = utc_now()
-                atomic_json(target / "job.json", row)
-                return SimpleNamespace(status=row["status"])
+    @router.post("/api/realwork-evaluations/{job_id}/cancel", status_code=202)
+    def cancel(job_id: str):
+        if receipt(job_id)["status"] not in {"QUEUED", "RUNNING"}:
+            raise HTTPException(409, "job already stopped")
+        atomic_json(directory(job_id) / "cancel.json", {"requested_at": utc_now()})
+        return {"cancellation_requested": True, "automatic_resume": False}
 
-            try:
-                state.dispatcher.submit(job_id, str(target), execute)
-            except DaedalusError:
-                row.update(status="ADMISSION_FAILED", finished_at=utc_now())
-                atomic_json(target / "job.json", row)
-                raise
-            return response
+    return router
 
-    @router.post("/api/realwork-evaluations/{job_id}/cancel",status_code=202)
-    def cancel(job_id:str):
-        if receipt(job_id)["status"] not in {"QUEUED","RUNNING"}:
-            raise HTTPException(409,"job already stopped")
-        atomic_json(directory(job_id)/"cancel.json",{"requested_at":utc_now()})
-        return {"cancellation_requested":True,"automatic_resume":False}
 
-    @router.get("/api/realwork-evaluations/{job_id}/artifacts/{name}")
-    def artifact(job_id:str,name:Literal["report.json","report.html","trials.csv","protocol.json","series-usage.json","evidence.zip","provider-metrics.json"]):
-        if name == "provider-metrics.json":
-            row=receipt(job_id)
-            if row["status"] in {"QUEUED","RUNNING"} or not row.get("started_at") or not row.get("finished_at"):
-                raise HTTPException(409,"provider export requires a stopped study interval")
-            records=state.store.connection.execute(
-                "SELECT name,value,unit,labels,recorded_at FROM metrics WHERE name LIKE 'provider_%' AND recorded_at>=? AND recorded_at<=? ORDER BY recorded_at,metric_id",
-                (row["started_at"],row["finished_at"])).fetchall()
-            output=[]
-            for record in records:
-                labels=json.loads(record["labels"])
-                output.append({"name":record["name"],"value":record["value"],"unit":record["unit"],
-                    "recorded_at":record["recorded_at"],"labels":{k:labels[k] for k in ["role","request_id","ok","error_code","inference_profile","http_status"] if k in labels}})
-            return JSONResponse(output)
-        if name == "evidence.zip":
-            target=directory(job_id)/"results"
-            row=receipt(job_id)
-            if row["status"] in {"QUEUED","RUNNING"}:
-                raise HTTPException(409,"evidence export requires a stopped study")
-            report=row.get("report",{})
-            stream=io.BytesIO()
-            with zipfile.ZipFile(stream,"w",zipfile.ZIP_DEFLATED) as archive:
-                for filename in ["report.json","protocol.json","series-usage.json","progress.json",
-                                 "worker-control.py"]:
-                    path=target/filename
-                    if path.is_file():
-                        archive.writestr(filename,path.read_bytes())
-                for path in (target/"model-calls").glob("call-*.json"):
-                    archive.writestr("model-calls/"+path.name,path.read_bytes())
-                for path in (target/"monetary-admissions").glob("request-*.json"):
-                    archive.writestr("monetary-admissions/"+path.name,path.read_bytes())
-                exported_tasks=set()
-                for trial in report.get("trials",[]):
-                    relative=trial.get("artifact_root","")
-                    if not re.fullmatch(r"trial-01-[A-Za-z0-9_-]+",relative):
-                        continue
-                    folder=target/relative
-                    if not folder.resolve().is_relative_to(target.resolve()):
-                        continue
-                    for filename in ["result.json","single-loop.json","daedalus-events.json","error.json"]:
-                        path=folder/filename
-                        if path.is_file():
-                            archive.writestr(relative+"/"+filename,path.read_bytes())
-                    commit=trial.get("candidate_commit","")
-                    if re.fullmatch(r"[0-9a-f]{40,64}",commit) and (folder/"repo/.git").exists():
-                        repo=folder/"repo"
-                        base=_git(repo,["rev-list","--max-parents=0","HEAD"],check=True).stdout.strip()
-                        patch=_git(repo,["diff",base,commit,"--"],check=True).stdout
-                        archive.writestr(relative+"/candidate.patch",redact_text(patch))
-                    case=trial["case"]
-                    if case not in exported_tasks and re.fullmatch(r"[A-Za-z0-9_-]+",case):
-                        task=DATA/"tasks"/case/"task.json"
-                        if task.is_file():
-                            archive.writestr("tasks/"+case+".json",task.read_bytes())
-                        upstream=DATA/"tasks"/case/"upstream"
-                        for license_path in upstream.glob("*/LICENSE*"):
-                            if license_path.is_file():
-                                archive.writestr("licenses/"+case+"/"+license_path.name,license_path.read_bytes())
-                        exported_tasks.add(case)
-            return Response(stream.getvalue(),media_type="application/zip",headers={"Content-Disposition":"attachment; filename=evidence.zip"})
-        path = directory(job_id)/"results"/name
-        if not path.is_file():
-            raise HTTPException(404,"artifact not ready")
-        return FileResponse(path,filename=name)
-
+def realwork_router(state):
+    """Combined history + execution router for explicit realwork research mode."""
+    router = APIRouter()
+    router.include_router(
+        realwork_history_router(
+            state,
+            catalog_provider=lambda: catalog(),
+            data_provider=lambda: DATA,
+        )
+    )
+    router.include_router(realwork_execution_router(state))
     return router

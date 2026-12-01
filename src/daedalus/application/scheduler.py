@@ -16,9 +16,8 @@ without replaying any conversation.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 from daedalus.application.fsm_service import StateMachineService
@@ -651,23 +650,9 @@ def _is_future(iso_timestamp: str) -> bool:
     return moment > datetime.now(UTC)
 
 
-def new_lease_deadline(ttl_sec: int) -> str:
-    return (datetime.now(UTC) + timedelta(seconds=ttl_sec)).isoformat(
-        timespec="microseconds"
-    ).replace("+00:00", "Z")
-
-
 def summarize_steps(store: EventStore, run_id: str) -> dict[str, int]:
     counts: dict[str, int] = {}
     for row in store.list_steps(run_id):
         state = str(row["state"])
         counts[state] = counts.get(state, 0) + 1
     return dict(sorted(counts.items()))
-
-
-def decode_json_list(raw: str) -> list[str]:
-    try:
-        value = json.loads(raw)
-    except (TypeError, ValueError):
-        return []
-    return [str(item) for item in value] if isinstance(value, list) else []

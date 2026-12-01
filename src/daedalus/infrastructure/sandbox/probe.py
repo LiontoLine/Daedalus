@@ -40,7 +40,7 @@ class IsolationUnavailable(DaedalusError):
 
 
 #: Named isolation levels a spec may request.
-ISOLATION_LEVELS = ("auto", "host-process", "seatbelt", "container")
+ISOLATION_LEVELS = ("auto", "auto-strict", "host-process", "seatbelt", "container")
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,17 +102,17 @@ class DriverRegistry:
         self,
         boundary: BoundarySpec,
         *,
-        requested: str = "auto",
+        requested: str = "",
     ) -> DriverChoice:
         """Pick a driver, or refuse. There is no silent downgrade."""
-        wanted = (requested or "auto").strip().lower()
+        wanted = (requested or boundary.isolation or "auto").strip().lower()
         if wanted not in ISOLATION_LEVELS:
             raise IsolationUnavailable(
                 f"unknown isolation level {requested!r}; known: {list(ISOLATION_LEVELS)}"
             )
 
         considered: list[tuple[str, bool, str]] = []
-        if wanted != "auto":
+        if wanted not in {"auto", "auto-strict"}:
             driver = self.get(wanted)
             report = _probe(driver, boundary.network_policy)
             considered.append((wanted, report.available, report.detail))
@@ -136,22 +136,44 @@ class DriverRegistry:
                 considered=tuple(considered),
             )
 
-        # `auto`: strongest first, skipping anything that cannot honour the network policy.
+        strict = wanted == "auto-strict"
+        # `auto` / `auto-strict`: strongest first, skipping anything that cannot honour the
+        # network policy. `auto-strict` additionally refuses drivers without kernel/process
+        # isolation (never silently falling back to host-process).
         for name in sorted(self.drivers, key=lambda n: -STRENGTH.get(n, -1)):
             driver = self.drivers[name]
             report = _probe(driver, boundary.network_policy)
+            if strict and report.available and not report.process_isolation.enforced:
+                considered.append(
+                    (
+                        name,
+                        False,
+                        "refused by auto-strict: driver does not enforce process/kernel isolation",
+                    )
+                )
+                continue
             considered.append((name, report.available, report.detail))
             if report.available:
                 return DriverChoice(
                     driver=driver,
                     report=report,
-                    requested="auto",
+                    requested=wanted,
                     reason=(
                         f"{name} is the strongest available driver that can honour "
                         f"network_policy={boundary.network_policy.value}"
+                        + (" with enforced process isolation" if strict else "")
                     ),
                     considered=tuple(considered),
                 )
+        if strict:
+            raise IsolationUnavailable(
+                "isolation='auto-strict' requires kernel/container isolation (container or "
+                "seatbelt), and none is available for "
+                f"network_policy={boundary.network_policy.value}. Install/start a container "
+                "runtime or explicitly opt into isolation='host-process' for trusted repos.",
+                requested=wanted,
+                considered=[{"driver": n, "available": a, "why": w} for n, a, w in considered],
+            )
         # The host-process driver is always available, so this is unreachable unless the
         # registry was built by hand without it.
         raise IsolationUnavailable(

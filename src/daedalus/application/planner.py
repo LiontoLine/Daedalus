@@ -18,8 +18,7 @@ import json
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Protocol
 
-from daedalus.domain.canonical import digest_of
-from daedalus.domain.ids import utc_now
+from daedalus.application.budget_policy import estimate_complexity_budget
 from daedalus.domain.spec import (
     AcceptanceCriterion,
     AssertionKind,
@@ -68,6 +67,10 @@ class PlanRequest:
     max_tokens_per_step: int = 20_000
     owner_id: str = "owner"
     extra_context: str = ""
+    #: Optional static complexity/step-aware budget sizing (clamped by ResourceBounds).
+    auto_budget: bool = False
+    repo_path: str = ""
+    progress_gated_retry: bool = False
 
 
 class Planner(Protocol):
@@ -140,6 +143,9 @@ class ResourceBounds:
             dependency_manifest=boundary.dependency_manifest,
             lock_file=boundary.lock_file,
             isolation=boundary.isolation,
+            max_files_changed=boundary.max_files_changed,
+            max_lines_deleted=boundary.max_lines_deleted,
+            max_diff_lines=boundary.max_diff_lines,
             version=boundary.version,
             created_at=boundary.created_at,
         )
@@ -297,16 +303,56 @@ class DeterministicPlanner:
             owner_id=request.owner_id,
         )
 
+        node_extra: dict[str, Any] = {"lint": "", "typecheck": ""}
+        step_tokens = request.max_tokens_per_step
+        max_attempts = 3
+        if request.auto_budget:
+            alloc = estimate_complexity_budget(
+                target_paths=request.target_paths,
+                repo_path=request.repo_path or None,
+                criteria_count=len(criteria),
+                step_count=1,
+                risk_level=request.risk_level,
+                max_tokens_per_step_ceiling=self.bounds.max_tokens_per_step,
+                max_tokens_per_run_ceiling=max(self.bounds.max_tokens_per_step, 200_000),
+                progress_gated_retry=bool(request.progress_gated_retry),
+            )
+            step_tokens = alloc.step_tokens
+            max_attempts = alloc.max_attempts
+            node_extra["budget_policy"] = alloc.to_dict()
+        elif request.progress_gated_retry:
+            node_extra["budget_policy"] = {
+                "version": 1,
+                "tier": "custom",
+                "step_tokens": step_tokens,
+                "run_tokens": max(step_tokens, 200_000),
+                "max_attempts": max_attempts,
+                "attempt_caps": [
+                    step_tokens,
+                    max(4096, int(round(step_tokens * 0.60))),
+                    max(4096, int(round(step_tokens * 0.40))),
+                ],
+                "phase_caps": {
+                    "initial_retrieval": min(step_tokens // 4, int(step_tokens * 0.15)),
+                    "primary_coding": int(step_tokens * 0.55),
+                    "evidence_repair": max(
+                        0, step_tokens - min(step_tokens // 4, int(step_tokens * 0.15)) - int(step_tokens * 0.55)
+                    ),
+                },
+                "progress_gated_retry": True,
+                "signals": {"target_file_count": len(request.target_paths)},
+            }
+
         node = PlanNode(
             node_id=f"{request.goal_id}-step-01",
             objective=request.objective,
             deps=(),
             expected_artifacts=tuple(request.target_paths),
             allowed_tools=("read", "write", "test"),
-            retry_policy=RetryPolicy(max_attempts=3),
+            retry_policy=RetryPolicy(max_attempts=max_attempts),
             timeout_sec=request.max_runtime_sec,
             intent=request.objective,
-            extra={"lint": "", "typecheck": ""},
+            extra=node_extra,
         )
         plan = PlanSpec(
             plan_id=f"PLAN-{request.goal_id}",
@@ -320,7 +366,7 @@ class DeterministicPlanner:
             fs_whitelist=tuple(request.target_paths),
             fs_denylist=NON_NEGOTIABLE_DENY,
             network_policy=request.network_policy,
-            max_tokens_per_step=request.max_tokens_per_step,
+            max_tokens_per_step=step_tokens,
             max_runtime_sec=request.max_runtime_sec,
             dependency_manifest=request.dependency_manifest,
             lock_file=request.lock_file,
@@ -636,20 +682,3 @@ def _strip_fence(text: str) -> str:
     if start != -1 and end > start:
         return stripped[start : end + 1]
     return stripped
-
-
-def spec_fingerprint(request: PlanRequest, bundle: SpecBundle) -> str:
-    """Digest linking a request to the spec it produced, for the audit trail."""
-    return digest_of(
-        {
-            "request_id": request.request_id,
-            "goal_id": request.goal_id,
-            "objective": request.objective,
-            "target_paths": list(request.target_paths),
-            "spec_digest": bundle.digest(),
-        }
-    )
-
-
-def bundle_created_at() -> str:
-    return utc_now()

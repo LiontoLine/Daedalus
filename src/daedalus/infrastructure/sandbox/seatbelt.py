@@ -23,6 +23,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -287,6 +288,10 @@ class SeatbeltDriver:
         scratch.mkdir(parents=True, exist_ok=True)
         profile = self.build_profile(worktree=worktree, boundary=boundary, scratch=scratch)
         env = {key: os.environ[key] for key in self.env_allowlist if key in os.environ}
+        # Prepend the active Python interpreter's bin directories ahead of `/usr/bin` so
+        # `/bin/sh -c "python3 ..."` resolves the real interpreter instead of macOS's `/usr/bin/python3`
+        # Xcode `xcrun` stub (which ignores `$TMPDIR` and tries to write `/var/folders/.../xcrun_db-*`).
+        env["PATH"] = _preferred_python_path(env.get("PATH", ""))
         # The child's temp dir is the scratch directory, so the profile can keep the write
         # boundary narrow while the command still has somewhere to write.
         env["TMPDIR"] = str(scratch)
@@ -348,6 +353,22 @@ class SeatbeltDriver:
             "read_only_roots": list(self.read_only_roots),
             "network_allowlist_supported": False,
         }
+
+
+def _preferred_python_path(existing: str) -> str:
+    """Place the running Python's real bin dirs ahead of `/usr/bin` without losing existing PATH."""
+    candidates = [
+        Path(sys.executable).parent,
+        Path(sys.prefix) / "bin",
+        Path(sys.base_prefix) / "bin",
+    ]
+    prefixes: list[str] = []
+    for folder in candidates:
+        text = str(folder)
+        if text and text != "/usr/bin" and folder.is_dir() and text not in prefixes:
+            prefixes.append(text)
+    existing_parts = [part for part in existing.split(os.pathsep) if part and part not in prefixes]
+    return os.pathsep.join([*prefixes, *existing_parts])
 
 
 def _decode(value: object) -> str:

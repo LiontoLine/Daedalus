@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from daedalus.application.upstream_contract import compile_contract
-from daedalus.config import Settings, WorkspaceSettings
+from daedalus.config import ServiceSettings, Settings, WorkspaceSettings
 from daedalus.infrastructure.knowledge import atomic_json
 from daedalus.service.app import create_app
 
@@ -74,7 +74,12 @@ def cycle(tmp_path, monkeypatch):
     monkeypatch.setattr(routes, "DATA", data)
     monkeypatch.setattr(routes, "catalog", lambda: [])
     workspace = tmp_path / "workspace"
-    app = create_app(Settings(workspace=WorkspaceSettings(root=str(workspace))))
+    app = create_app(
+        Settings(
+            workspace=WorkspaceSettings(root=str(workspace)),
+            service=ServiceSettings(enable_realwork_research=True),
+        )
+    )
     clients, executions = [], []
     model = SimpleNamespace(model="deepseek-flash")
     model.for_profile = lambda _: model

@@ -15,8 +15,9 @@ from daedalus.application.benchmark import MeteredClient
 from daedalus.application.review_probes import run_review_comparison
 from daedalus.application.service_lifecycle import stop_requested
 from daedalus.domain.ids import new_id, utc_now
-from daedalus.errors import DaedalusError, ModelError
+from daedalus.errors import ModelError
 from daedalus.infrastructure.knowledge import atomic_json
+from daedalus.service.job_dispatch import submit_job_receipt
 
 
 class ReviewEvaluationRequest(BaseModel):
@@ -92,8 +93,6 @@ def review_router(state):
                 "automatic_resume": False,
                 "inference_profile": getattr(client, "inference_profile", "configured"),
             }
-            atomic_json(target / "job.json", row)
-            response = dict(row)
 
             def should_stop():
                 return stop_requested() or (target / "cancel-request.json").exists()
@@ -143,13 +142,7 @@ def review_router(state):
                     atomic_json(target / "job.json", row)
                 return SimpleNamespace(status=row["status"])
 
-            try:
-                state.dispatcher.submit(job_id, str(target), execute)
-            except DaedalusError:
-                row.update(status="ADMISSION_FAILED", finished_at=utc_now())
-                atomic_json(target / "job.json", row)
-                raise
-            return response
+            return submit_job_receipt(state.dispatcher, job_id, target, row, execute)
 
     @router.get("/api/review-evaluations/{job_id}")
     def view(job_id: str):

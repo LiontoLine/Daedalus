@@ -16,7 +16,7 @@
 
 以下内容不纳入默认公开包：
 
-- `paper/`、`archive/`、`external_data/`：论文产物、历史归档、上游源码与数据副本。
+- `paper/`、`archive/`、`history/`、`external_data/`：论文产物、历史归档、本地历史留存、上游源码与数据副本。
 - `docs/` 中未放行的文件和子目录：运行证据、报告、截图、个人材料等。
 - `scripts/maintenance/`：依赖本地研究资料的维护脚本。
 - `.git/`：旧提交、作者与提交者邮箱、远程地址、reflog 和已删除文件。

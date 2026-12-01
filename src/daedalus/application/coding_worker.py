@@ -451,6 +451,235 @@ def _recorded_outcome(receipt: dict) -> bool:
     )
 
 
+def _public_behavior_path_catalog(context: WorkerContext) -> dict[str, dict[str, tuple[str, ...]]]:
+    """Return declared public change/invariant path IDs per frozen v2 behavior criterion."""
+    criteria = list(context.node.acceptance_criteria or context.bundle.goal.acceptance_criteria)
+    if context.bundle.plan.integrated_acceptance:
+        for criterion in context.bundle.goal.acceptance_criteria:
+            if criterion not in criteria:
+                criteria.append(criterion)
+    catalog: dict[str, dict[str, tuple[str, ...]]] = {}
+    for criterion in criteria:
+        if not is_behavior(criterion):
+            continue
+        expect = criterion.expect if isinstance(criterion.expect, dict) else {}
+        contract = expect.get("behavior_contract")
+        if not isinstance(contract, dict) or contract.get("version") != 2:
+            continue
+        paths = contract.get("behavior_paths")
+        if not isinstance(paths, list):
+            continue
+        change_ids = tuple(
+            p["id"] for p in paths
+            if isinstance(p, dict) and p.get("role") == "change" and isinstance(p.get("id"), str)
+        )
+        invariant_ids = tuple(
+            p["id"] for p in paths
+            if isinstance(p, dict) and p.get("role") == "invariant" and isinstance(p.get("id"), str)
+        )
+        if change_ids and invariant_ids:
+            catalog[criterion.criterion_id] = {"change": change_ids, "invariant": invariant_ids}
+    return catalog
+
+
+def _match_declared_path(condition_text: str, candidates: Sequence[str]) -> str | None:
+    """Return the unique declared public path/criterion ID named in a condition, else None."""
+    matches = [
+        candidate for candidate in candidates
+        if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(candidate)}(?![A-Za-z0-9_-])", condition_text)
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _hypothesis_spec_for(
+    criterion_id: str | None,
+    catalog: dict[str, dict[str, tuple[str, ...]]],
+    repair_pair: tuple[str, str] | None,
+) -> dict[str, Any] | None:
+    """Return the public path binding target for a repeated or paired repair criterion."""
+    if criterion_id and criterion_id in catalog:
+        return {
+            "kind": "behavior_paths",
+            "criterion_id": criterion_id,
+            "change_paths": catalog[criterion_id]["change"],
+            "invariant_paths": catalog[criterion_id]["invariant"],
+        }
+    if repair_pair is not None:
+        fix_id, preserve_id = repair_pair
+        return {
+            "kind": "paired_criteria",
+            "criterion_id": fix_id,
+            "change_paths": (fix_id,),
+            "invariant_paths": (preserve_id,),
+        }
+    if len(catalog) == 1:
+        only_id, roles = next(iter(catalog.items()))
+        return {
+            "kind": "behavior_paths",
+            "criterion_id": only_id,
+            "change_paths": roles["change"],
+            "invariant_paths": roles["invariant"],
+        }
+    return None
+
+
+def _bind_hypothesis_prediction(
+    causal_hypothesis: dict[str, str],
+    spec: dict[str, Any] | None,
+) -> dict[str, str] | None:
+    """Bind change_condition and preserve_condition to declared public paths."""
+    if not spec:
+        return None
+    change_cond = causal_hypothesis.get("change_condition", "")
+    preserve_cond = causal_hypothesis.get("preserve_condition", "")
+    if not change_cond or not preserve_cond:
+        return None
+    change_path = _match_declared_path(change_cond, spec["change_paths"])
+    preserve_path = _match_declared_path(preserve_cond, spec["invariant_paths"])
+    if not change_path or not preserve_path or change_path == preserve_path:
+        return None
+    return {
+        "kind": spec["kind"],
+        "criterion_id": spec["criterion_id"],
+        "change_path": change_path,
+        "preserve_path": preserve_path,
+        "change_condition": change_cond,
+        "preserve_condition": preserve_cond,
+    }
+
+
+def _hypothesis_key(hypothesis: dict[str, Any]) -> tuple[str, str, str, str, str]:
+    return (
+        str(hypothesis["criterion_id"]),
+        str(hypothesis["change_path"]),
+        str(hypothesis["preserve_path"]),
+        str(hypothesis["change_condition"]),
+        str(hypothesis["preserve_condition"]),
+    )
+
+
+def _resolve_bound_hypothesis(
+    causal_hypothesis: dict[str, str],
+    criterion_id: str | None,
+    catalog: dict[str, dict[str, tuple[str, ...]]],
+    repair_pair: tuple[str, str] | None,
+) -> dict[str, str] | None:
+    """Bind a repair hypothesis to a unique declared public path pair, failing closed on ambiguity."""
+    spec = _hypothesis_spec_for(criterion_id, catalog, repair_pair)
+    if spec is not None:
+        return _bind_hypothesis_prediction(causal_hypothesis, spec)
+    if criterion_id is None and len(catalog) > 1:
+        matches = []
+        for cid in catalog:
+            bound = _bind_hypothesis_prediction(
+                causal_hypothesis, _hypothesis_spec_for(cid, catalog, None),
+            )
+            if bound is not None:
+                matches.append(bound)
+        return matches[0] if len(matches) == 1 else None
+    return None
+
+
+def _latest_hypothesis_verdict(
+    verifications: Sequence[dict[str, Any]], tree: str,
+) -> dict[str, Any] | None:
+    for row in reversed(verifications):
+        if row.get("tree_digest") == tree:
+            return row
+    return None
+
+
+def _verify_hypothesis_against_receipts(
+    hypothesis: dict[str, str],
+    tree: str,
+    receipts: Sequence[dict],
+) -> dict[str, Any]:
+    """Check a candidate's public-path prediction against same-tree executed check receipts."""
+    same_tree = [row for row in receipts if row.get("tree_digest") == tree]
+    base: dict[str, Any] = {
+        "criterion_id": hypothesis["criterion_id"],
+        "kind": hypothesis["kind"],
+        "tree_digest": tree,
+        "change_path": hypothesis["change_path"],
+        "preserve_path": hypothesis["preserve_path"],
+        "change_condition": hypothesis["change_condition"],
+        "preserve_condition": hypothesis["preserve_condition"],
+        "change_met": None,
+        "preserve_met": None,
+        "status": "unknown",
+        "receipt_sha256": "",
+        "approval": False,
+    }
+    if hypothesis["kind"] == "behavior_paths":
+        matching = [row for row in same_tree if row.get("criterion_id") == hypothesis["criterion_id"]]
+        if not matching:
+            return base
+        row = matching[-1]
+        behavior = row.get("behavior_path_evidence")
+        if not _recorded_outcome(row) or not isinstance(behavior, dict):
+            return base
+        outcomes = behavior.get("outcomes")
+        if (not isinstance(outcomes, dict)
+                or hypothesis["change_path"] not in outcomes
+                or hypothesis["preserve_path"] not in outcomes):
+            return base
+        change_met = bool(outcomes[hypothesis["change_path"]])
+        preserve_met = bool(outcomes[hypothesis["preserve_path"]])
+        if change_met and preserve_met and row.get("passed") is True:
+            status = "confirmed"
+        elif change_met and (not preserve_met or row.get("passed") is False):
+            status = "falsified_change_only"
+        elif not change_met and preserve_met:
+            status = "falsified_change_unmet"
+        else:
+            status = "falsified_both_unmet"
+        return {
+            **base,
+            "change_met": change_met,
+            "preserve_met": preserve_met,
+            "status": status,
+            "receipt_sha256": str(behavior.get("receipt_sha256", "")),
+        }
+
+    # paired_criteria: fix criterion vs preserve criterion on the exact same tree.
+    fix_rows = [row for row in same_tree if row.get("criterion_id") == hypothesis["change_path"]]
+    pre_rows = [row for row in same_tree if row.get("criterion_id") == hypothesis["preserve_path"]]
+    fix_row = fix_rows[-1] if fix_rows else None
+    pre_row = pre_rows[-1] if pre_rows else None
+    fix_ok = fix_row is not None and _recorded_outcome(fix_row)
+    pre_ok = pre_row is not None and _recorded_outcome(pre_row)
+    if not fix_ok:
+        return base
+    change_met = bool(fix_row["passed"])
+    if not change_met:
+        preserve_met = bool(pre_row["passed"]) if pre_ok else None
+        status = "falsified_both_unmet" if preserve_met is False else "falsified_change_unmet"
+        return {
+            **base,
+            "change_met": False,
+            "preserve_met": preserve_met,
+            "status": status,
+            "receipt_sha256": str(fix_row.get("evidence_digest", "")),
+        }
+    if not pre_ok:
+        return {
+            **base,
+            "change_met": True,
+            "preserve_met": None,
+            "status": "unknown",
+            "receipt_sha256": str(fix_row.get("evidence_digest", "")),
+        }
+    preserve_met = bool(pre_row["passed"])
+    status = "confirmed" if preserve_met else "falsified_change_only"
+    return {
+        **base,
+        "change_met": True,
+        "preserve_met": preserve_met,
+        "status": status,
+        "receipt_sha256": str(pre_row.get("evidence_digest", "")),
+    }
+
+
 @dataclass
 class _EngineeringState:
     """Attempt-local observations; never approval or a replacement for the frozen goal."""
@@ -482,6 +711,10 @@ class _EngineeringState:
     criteria: tuple[str, ...] = ()
     history: tuple[tuple[str, dict[str, bool]], ...] = ()
     repair_pair: tuple[str, str] | None = None
+    behavior_path_catalog: dict[str, dict[str, tuple[str, ...]]] = field(default_factory=dict)
+    active_hypothesis: dict[str, str] | None = None
+    hypothesis_verifications: list[dict[str, Any]] = field(default_factory=list)
+    falsified_hypotheses: set[tuple[str, str, str, str, str]] = field(default_factory=set)
 
     def local_outcomes(self) -> dict[str, dict[str, bool]]:
         trees: dict[str, dict[str, bool]] = {}
@@ -554,7 +787,8 @@ class _EngineeringState:
             + "\nBefore editing, contrast the two scenarios: which current input, state, "
             "or call-path condition requires the new result only on one side? Trace it to "
             "the condition in the edited source, not the test name or a literal example. "
-            "In the same edit's rationale, state that condition and predict both checks. "
+            f'In the edit JSON, include testable "change_condition" (naming "{fix}") and '
+            f'"preserve_condition" (naming "{preserve}") plus a short rationale predicting both checks. '
             "If you cannot find a condition that preserves the other path, inspect its "
             "caller instead of guessing. Use a terminal edit to check fix first, then preserve "
             "on the same candidate. A rationale or a single pass is not approval.\n"
@@ -774,10 +1008,13 @@ class ModelWorker:
             status["max_tokens_per_step"] - status["step_used"] - status["step_reserved"],
             status["max_tokens_per_run"] - status["run_used"] - status["run_reserved"],
         )
-        # Leave a bounded allowance for review. This is an estimate/check, not spend.
-        affordable = (
-            remaining - self._estimate(prompt, output_tokens=0) - self.review_headroom_tokens
+        # Leave a bounded allowance for review (sharing the named review pool if active).
+        extra_review = (
+            self.budget.additional_headroom(self.review_headroom_tokens, pool="review")
+            if hasattr(self.budget, "additional_headroom")
+            else self.review_headroom_tokens
         )
+        affordable = remaining - self._estimate(prompt, output_tokens=0) - extra_review
         return max(1024, min(desired, affordable))
 
     @property
@@ -888,7 +1125,11 @@ class ModelWorker:
                         and type(row.get("passed")) is bool):
                     observed.setdefault(row["tree_digest"], {})[criterion_id] = row["passed"]
             history.extend(reversed(list(observed.items())))
-        state = _EngineeringState(criteria=criteria, history=tuple(history))
+        state = _EngineeringState(
+            criteria=criteria,
+            history=tuple(history),
+            behavior_path_catalog=_public_behavior_path_catalog(context),
+        )
         deadline = time.monotonic() + context.node.timeout_sec
         if context.deadline_monotonic:
             deadline = min(deadline, context.deadline_monotonic)
@@ -906,41 +1147,133 @@ class ModelWorker:
             state.rounds += 1
             state.action = "candidate"
             result = self._implement_once(sandbox, context, _state=state)
+            candidate_tree = result.extra.get("_candidate_tree", "")
+            active_hyp = (
+                state.active_hypothesis
+                if result.ok and state.active_hypothesis
+                and state.active_hypothesis.get("tree_digest") == candidate_tree
+                else None
+            )
             continuing_edit = state.action == "edit" and (
                 state.repair_pair is not None or bool(state.fork_recheck_ids)
                 or result.extra.get("_recheck_failed_behavior")
+                or active_hyp is not None
             )
+            hypothesis_checks: tuple[str, ...] = ()
+            if active_hyp is not None:
+                hypothesis_checks = (
+                    (active_hyp["criterion_id"],)
+                    if active_hyp["kind"] == "behavior_paths"
+                    else (active_hyp["change_path"], active_hyp["preserve_path"])
+                )
+            repair_checks = tuple(dict.fromkeys((
+                *hypothesis_checks,
+                *state.repair_order(include_fork=continuing_edit),
+            )))
             if (result.ok and (state.action in {"candidate", "finish"} or continuing_edit)
-                    and self.capabilities["checks"] and len(state.check_ids) < MAX_WORKER_CHECKS
-                    and (repair_checks := state.repair_order(include_fork=continuing_edit))):
+                    and self.capabilities["checks"]
+                    and (repair_checks or active_hyp is not None)):
                 try:
-                    tree = result.extra["_candidate_tree"]
-                    for criterion_id in repair_checks:
-                        if len(state.check_ids) >= MAX_WORKER_CHECKS:
-                            break
-                        if (tree, criterion_id) in state.check_ids:
-                            continue
-                        checked = self._run_declared_check(
-                            sandbox, context, state,
-                            CheckRequest(criterion_id, "Verify the paired repair or recorded failure."),
-                            model=result.model,
-                        )
-                        result.execution_log += "\nAUTOMATIC REPAIR " + checked.execution_log
-                        result.extra.setdefault("check_receipts", []).extend(
-                            checked.extra.get("check_receipts", [])
-                        )
-                        if not checked.ok:
-                            result = replace(
-                                result, ok=False, error=checked.error, summary=checked.summary,
+                    tree = candidate_tree
+                    if len(state.check_ids) < MAX_WORKER_CHECKS:
+                        for criterion_id in repair_checks:
+                            if len(state.check_ids) >= MAX_WORKER_CHECKS:
+                                break
+                            if (tree, criterion_id) in state.check_ids:
+                                continue
+                            checked = self._run_declared_check(
+                                sandbox, context, state,
+                                CheckRequest(criterion_id, "Verify the paired repair or recorded failure."),
+                                model=result.model,
                             )
-                            break
-                        receipt = checked.extra["check_receipts"][0]
-                        result.extra.update(
-                            _continue=continuing_edit or not receipt["passed"],
-                            _observation=checked.extra["_observation"],
-                        )
-                        if not receipt["passed"]:
-                            break
+                            result.execution_log += "\nAUTOMATIC REPAIR " + checked.execution_log
+                            result.extra.setdefault("check_receipts", []).extend(
+                                checked.extra.get("check_receipts", [])
+                            )
+                            if not checked.ok:
+                                result = replace(
+                                    result, ok=False, error=checked.error, summary=checked.summary,
+                                )
+                                break
+                            receipt = checked.extra["check_receipts"][0]
+                            if not receipt["executed"]:
+                                result = replace(
+                                    result, ok=False,
+                                    error=result.error or "execution_environment_unavailable",
+                                    summary="declared check did not complete execution",
+                                )
+                                result.extra.update(
+                                    _continue=False,
+                                    _observation=checked.extra["_observation"],
+                                )
+                                break
+                            result.extra.update(
+                                _continue=continuing_edit or not receipt["passed"],
+                                _observation=checked.extra["_observation"],
+                            )
+                            if not receipt["passed"]:
+                                break
+                    if active_hyp is not None:
+                        all_receipts = [*state.check_receipts, *result.extra.get("check_receipts", [])]
+                        verdict = _verify_hypothesis_against_receipts(active_hyp, tree, all_receipts)
+                        state.hypothesis_verifications.append(verdict)
+                        result.extra["hypothesis_verification"] = verdict
+                        state.active_hypothesis = None
+                        verdict_summary = json.dumps({
+                            "status": verdict["status"],
+                            "criterion_id": verdict["criterion_id"],
+                            "change_path": verdict["change_path"],
+                            "change_met": verdict["change_met"],
+                            "preserve_path": verdict["preserve_path"],
+                            "preserve_met": verdict["preserve_met"],
+                            "tree_digest": verdict["tree_digest"],
+                            "approval": False,
+                        }, ensure_ascii=False, separators=(",", ":"))
+                        if verdict["status"] == "unknown":
+                            note = (
+                                "\nHYPOTHESIS UNKNOWN (acceptance check did not execute; "
+                                "not classified as confirmed or code defect):\n" + verdict_summary
+                            )
+                            result = replace(
+                                result, ok=False,
+                                error=result.error or "execution_environment_unavailable",
+                                summary=(
+                                    result.summary if not result.ok and result.error
+                                    else "repair hypothesis verification could not be executed"
+                                ),
+                                execution_log=result.execution_log + note,
+                            )
+                            result.extra["_continue"] = False
+                            result.extra["_observation"] = result.extra.get("_observation", "") + note
+                        elif verdict["status"].startswith("falsified_"):
+                            state.falsified_hypotheses.add(_hypothesis_key(verdict))
+                            note = (
+                                "\nHYPOTHESIS FALSIFIED (same-tree receipt contradicts prediction; "
+                                "candidate refused for promotion):\n" + verdict_summary
+                            )
+                            result.execution_log += note
+                            result.extra["_observation"] = result.extra.get("_observation", "") + note
+                            can_repair = (
+                                state.action != "finish"
+                                and state.rounds < MAX_ENGINEERING_ACTIONS
+                                and len(state.check_ids) < MAX_WORKER_CHECKS
+                            )
+                            if can_repair:
+                                result.extra["_continue"] = True
+                            else:
+                                result = replace(
+                                    result, ok=False,
+                                    error="worker_validation_failed",
+                                    summary=f"repair hypothesis falsified ({verdict['status']}); candidate refused",
+                                )
+                                result.extra["_continue"] = False
+                        else:
+                            note = (
+                                "\nHYPOTHESIS CONFIRMED (same-tree receipt matches prediction; "
+                                "outer gates still run):\n" + verdict_summary
+                            )
+                            result.execution_log += note
+                            result.extra["_observation"] = result.extra.get("_observation", "") + note
                 except Exception as error:  # noqa: BLE001 - no unchecked dispatch after a tool fault
                     result = self._context_failure(error, tokens=result.tokens_used)
             if result.extra.get("_recoverable_action"):
@@ -1010,6 +1343,13 @@ class ModelWorker:
                 "actions": state.actions,
                 "stop_reason": result.error or "candidate_ready",
             },
+            **(
+                {
+                    "hypothesis_verifications": state.hypothesis_verifications,
+                    "hypothesis_verification": state.hypothesis_verifications[-1],
+                }
+                if state.hypothesis_verifications else {}
+            ),
         )
         result = replace(
             result, tokens_used=state.tokens, extra=extra,
@@ -1047,14 +1387,13 @@ class ModelWorker:
             )
         return result
 
-    def _implement_once(
+    def _prepare_turn_prompt(
         self,
         sandbox: GitSandbox,
         context: WorkerContext,
-        *,
         _state: _EngineeringState,
-    ) -> WorkerResult:
-        guard = BoundaryGuard(boundary=context.bundle.boundary, meta=context.bundle.meta)
+    ) -> WorkerResult | tuple[str, str, str, str | None, bool, dict[str, Any] | None]:
+        """Gather bounded source/retrieval context, render the turn prompt, and screen secrets."""
         try:
             current_tree = sandbox.tree_digest()
             locator = getattr(self.inspection_context, "traceback_request", None)
@@ -1112,12 +1451,16 @@ class ModelWorker:
                 else None,
             )
             if _state.rounds == 1 and self.reference_context is not None:
-                reusable = any(
-                    isinstance(row, dict) and (
-                        row.get("historical_engineering_observations")
-                        or row.get("failed_criteria")
-                        or row.get("evidence_kind") == "review_hypothesis"
-                    ) for row in context.repair_memory
+                reusable = (
+                    bool(context.node.extra.get("repair_root_spec_digest"))
+                    or (context.attempt > 1 and bool(context.revision_feedback))
+                    or any(
+                        isinstance(row, dict) and (
+                            row.get("historical_engineering_observations")
+                            or row.get("failed_criteria")
+                            or row.get("evidence_kind") == "review_hypothesis"
+                        ) for row in context.repair_memory
+                    )
                 )
                 if reusable:
                     _state.reference = (
@@ -1132,6 +1475,10 @@ class ModelWorker:
             prompt += _state.reference + _state.context(current_tree) + _state.paired_context()
             repeated = _state.repeated_constraint_failure(current_tree)
             fresh_source = repeated is not None and _state.has_fresh_source(current_tree)
+            repeated_hyp_spec = (
+                _hypothesis_spec_for(repeated, _state.behavior_path_catalog, _state.repair_pair)
+                if repeated is not None else None
+            )
             if repeated is not None:
                 if len(_state.check_ids) >= MAX_WORKER_CHECKS or (
                     not fresh_source and (
@@ -1140,14 +1487,28 @@ class ModelWorker:
                     )
                 ):
                     return _state.stop_repeated_failure()
+                repeated_payload: dict[str, Any] = {
+                    "criterion_id": repeated,
+                    "fresh_source": fresh_source,
+                }
+                if repeated_hyp_spec is not None:
+                    repeated_payload["change_paths"] = list(repeated_hyp_spec["change_paths"])
+                    repeated_payload["invariant_paths"] = list(repeated_hyp_spec["invariant_paths"])
                 prompt += (
                     ("\nREPEATED PAIRED FAILURE\n" if _state.repair_pair else "\nREPEATED BEHAVIOR FAILURE\n")
-                    + json.dumps({"criterion_id": repeated, "fresh_source": fresh_source})
+                    + json.dumps(repeated_payload, ensure_ascii=False)
                     + "\nTwo different edited trees had the same executed outcomes. This is "
                     "not proof of the same cause. Before another edit, inspect new current "
                     "source relevant to a different cause, then name that distinction in "
-                    "a short rationale (at most 240 characters). Finish if no justified "
-                    "edit remains. No extra reads, checks or budget are granted.\n"
+                    "a short rationale (at most 240 characters)"
+                    + (
+                        ', and state testable "change_condition" (naming the public path in '
+                        'change_paths that should change) and "preserve_condition" (naming the '
+                        'public path in invariant_paths that must stay preserved). Both '
+                        "predictions will be checked against same-tree receipts. "
+                        if repeated_hyp_spec is not None else ". "
+                    )
+                    + "Finish if no justified edit remains. No extra reads, checks or budget are granted.\n"
                 )
             prompt += "\nENGINEERING DIAGNOSIS (deterministic guidance, not approval):\n" + json.dumps(
                 _state.diagnosis(
@@ -1187,6 +1548,14 @@ class ModelWorker:
                 error=error.code,
                 extra={"findings": list(error.context.get("findings", ()))},
             )
+        return prompt, current_tree, focused_tree, repeated, fresh_source, repeated_hyp_spec
+
+    def _dispatch_model_turn(
+        self,
+        prompt: str,
+        context: WorkerContext,
+    ) -> WorkerResult | tuple[Any, int]:
+        """Enforce deadline & shared review-pool budget headroom, then dispatch one model turn."""
         if context.deadline_monotonic <= time.monotonic():
             return WorkerResult(
                 ok=False, error="worker_deadline_exceeded",
@@ -1199,7 +1568,9 @@ class ModelWorker:
             # a retry loop spend without limit and only discover it once the money is gone.
             try:
                 self.budget.check(
-                    estimated=self._estimate(prompt, output_limit) + self.review_headroom_tokens
+                    estimated=self._estimate(prompt, output_limit),
+                    headroom=self.review_headroom_tokens,
+                    pool="review",
                 )
             except Exception as error:  # noqa: BLE001 - reported as a failed candidate
                 return WorkerResult(
@@ -1220,6 +1591,7 @@ class ModelWorker:
                 budget=self.budget,
                 estimated=self._estimate(prompt, output_limit),
                 headroom=self.review_headroom_tokens,
+                headroom_pool="review",
                 temperature=0.0,
                 max_tokens=output_limit,
                 response_format_json=True,
@@ -1287,9 +1659,16 @@ class ModelWorker:
                 model=getattr(self.client, "model", ""),
                 error="model_usage_unknown" if unknown else "model_call_failed",
             )
-
         self.last_raw = completion.text
+        return completion, output_limit
 
+    def _parse_model_action(
+        self,
+        completion: Any,
+        context: WorkerContext,
+        _state: _EngineeringState,
+    ) -> WorkerResult | tuple[dict[str, Any], str]:
+        """Parse and validate the model's returned JSON action envelope."""
         try:
             payload = json.loads(
                 _strip_fence(completion.text), object_pairs_hook=_unique_action_fields,
@@ -1319,228 +1698,319 @@ class ModelWorker:
                 extra={"_recoverable_action": recoverable},
             )
 
-        try:
-            if not isinstance(payload, dict):
-                raise ValueError("edit plan must be an object")
-            # Some JSON-mode models put the read action into the edit envelope.
-            # Accept a bounded, entirely read-only batch, never mixed read/write operations.
-            nested = payload.get("operations")
-            if (
-                "action" not in payload
-                and set(payload) <= {"summary", "rationale", "operations"}
-                and isinstance(nested, list)
-                and 1 <= len(nested) <= MAX_INSPECTIONS
-                and all(isinstance(row, dict) and row.get("op") == "inspect"
-                        and "action" not in row for row in nested)
-            ):
-                payload = {"action":"inspect", "requests":[
-                    {key:value for key,value in row.items() if key != "op"} for row in nested
-                ]}
-            action = payload.get("action", "candidate")
-            if action not in {"candidate", "inspect", "investigate", "check", "edit", "finish"}:
-                raise ValueError("unsupported engineering action")
-            _state.action = action
-            if context.deadline_monotonic and time.monotonic() >= context.deadline_monotonic:
-                return WorkerResult(
-                    ok=False, error="worker_deadline_exceeded",
-                    summary="the shared deadline expired before applying the returned action",
-                    execution_log="Late model output was retained; no action or write executed.",
-                    tokens_used=completion.total_tokens, model=completion.model,
-                )
-            if action in {"inspect", "investigate", "check", "edit"} and not self.enable_continuations:
-                raise ValueError("this one-shot worker cannot request continuation actions")
-            if payload.get("action") == "inspect":
-                try:
-                    raw_requests = payload.get("requests", [payload])
-                    if (not isinstance(raw_requests, list) or not raw_requests
-                            or len(raw_requests) > MAX_INSPECTIONS
-                            or payload.get("operations", []) != []):
-                        raise ValueError("inspection requires a bounded read-only request batch")
-                    requests = [InspectionRequest.parse(row) for row in raw_requests]
-                except SecretInPayload as error:
-                    return WorkerResult(
-                        ok=False,
-                        summary="unsafe inspection request refused",
-                        execution_log=error.message,
-                        tokens_used=completion.total_tokens,
-                        worker_id=self.worker_id,
-                        model=completion.model,
-                        error=error.code,
-                    )
-                except (ValueError,TypeError,KeyError) as error:
-                    return WorkerResult(
-                        ok=False,summary="model returned an unusable edit plan",
-                        execution_log=f"Invalid read-only inspection request: {error}. "
-                        "No tool or write executed. Each request needs gap (1-240 characters). "
-                        'Use {"action":"inspect","tool":"grep","query":"function_name",'
-                        '"path":"module.py","gap":"need the current definition"}. '
-                        "Use action=inspect, not an edit operation; "
-                        "do not repeat the invalid envelope.",
-                        tokens_used=completion.total_tokens,worker_id=self.worker_id,
-                        model=completion.model,error="invalid_edit_plan",
-                        extra={"_recoverable_action": bool(_state.inspection_ids)
-                               and isinstance(raw_requests, list)
-                               and 0 < len(raw_requests) <= MAX_INSPECTIONS
-                               and payload.get("operations", []) == []
-                               and all(isinstance(row, dict) and row.get("operations", []) == []
-                                       for row in raw_requests)},
-                    )
-                if self.inspection_context is None:
-                    raise ValueError("inspection is unavailable")
-                tree = sandbox.tree_digest()
-                identities = {(tree, request.identity) for request in requests}
-                if len(identities) != len(requests):
-                    raise ValueError("ambiguous inspection batch repeats the same request")
-                remaining = MAX_INSPECTIONS - len(_state.inspection_ids)
-                refusal = (
-                    f"Inspection batch refused: {len(requests)} reads requested, "
-                    f"{remaining} inspections remain. Request no more than the remaining "
-                    "allowance, or use current observations to edit/check/finish."
-                    if len(requests) > remaining else
-                    "Inspection batch refused: repeated arguments on unchanged source. "
-                    "Reuse the existing observation, choose a new gap, or edit/check/finish."
-                    if identities & _state.inspection_ids
-                    else ""
-                )
-                if refusal:
-                    return WorkerResult(
-                        ok=False, error="inspection_request_refused", summary=refusal,
-                        execution_log=refusal, tokens_used=completion.total_tokens,
-                        model=completion.model, extra={"_recoverable_action": True},
-                    )
-                observations = []
-                try:
-                    for request in requests:
-                        observation = self._observe_source(
-                            sandbox, context, request, _state, tree,
-                        )
-                        observations.append(observation)
-                except Exception as error:  # noqa: BLE001 - preserve completed evidence and spend
-                    return self._context_failure(
-                        error, tokens=completion.total_tokens,
-                        receipts=[o.receipt for o in observations],
-                    )
-                _state.inspection_ids.update(identities)
-                return WorkerResult(
-                    ok=True, tokens_used=completion.total_tokens, model=completion.model,
-                    execution_log="".join(
-                        "INSPECTION " + json.dumps(o.receipt, sort_keys=True) + "\n"
-                        for o in observations
-                    ),
-                    extra={
-                        "_continue": True,
-                        "_observation": "\nREAD-ONLY OBSERVATION:\n" + "\n".join(
-                            _model_observation(o.content) for o in observations
-                        ),
-                        "inspection_receipts": [o.receipt for o in observations],
-                    },
-                )
-            if payload.get("action") == "investigate":
-                if _state.investigated or self.investigate_context is None:
-                    raise ValueError("only one available investigation may precede a candidate")
-                query, gap = payload.get("query"), payload.get("gap")
-                tree = sandbox.tree_digest()
-                if (
-                    not isinstance(query, str)
-                    or not isinstance(gap, str)
-                    or not 0 < len(query.strip()) <= 240
-                    or not 0 < len(gap.strip()) <= 240
-                    or payload.get("operations", []) != []
-                ):
-                    raise ValueError("investigation requires a query, evidence gap and no edits")
-                try:
-                    assert_outbound_clean(query + "\n" + gap, where="coder investigation request")
-                    evidence = self.investigate_context(context, query.strip(), gap.strip())
-                except Exception as error:  # noqa: BLE001 - no edits have been applied
-                    return WorkerResult(
-                        ok=False,
-                        summary="evidence investigation failed",
-                        execution_log=getattr(error, "message", "investigation unavailable"),
-                        tokens_used=completion.total_tokens,
-                        worker_id=self.worker_id,
-                        model=completion.model,
-                        error=getattr(error, "code", "retrieval_unavailable"),
-                    )
-                if not evidence:
-                    return WorkerResult(
-                        ok=False,
-                        summary="investigation found no usable evidence",
-                        tokens_used=completion.total_tokens,
-                        worker_id=self.worker_id,
-                        model=completion.model,
-                        error="retrieval_insufficient_evidence",
-                    )
-                if type(evidence) is not str:
-                    raise TypeError("investigation result must be text")
-                assert_outbound_clean(evidence, where="coding investigation result")
-                _state.remember("investigation", tree, evidence)
-                _state.investigated = True
-                return WorkerResult(
-                    ok=True, tokens_used=completion.total_tokens, model=completion.model,
-                    extra={
-                        "_continue": True,
-                        "_observation": "\nINVESTIGATION RESULT (allowance used):\n" + evidence,
-                    },
-                )
-            if action == "check":
-                request = CheckRequest.parse(payload)
-                return self._run_declared_check(
-                    sandbox, context, _state, request,
-                    tokens=completion.total_tokens, model=completion.model,
-                )
-            if action == "finish":
-                if payload.get("operations", []) != []:
-                    raise ValueError("finish cannot include edits; use an edit or candidate batch")
-                changed = sandbox.changed_files()
-                tree = sandbox.tree_digest()
-                current = [row for row in _state.check_receipts if row["tree_digest"] == tree]
-                if any(not row["passed"] for row in current):
-                    return WorkerResult(
-                        ok=False, error="worker_validation_failed",
-                        summary="the current candidate still fails a requested check",
-                        execution_log=_state.feedback, tokens_used=completion.total_tokens,
-                    )
-                if not changed or not (_state.edit_rounds or current):
-                    raise EditPlanNoChange("no implemented or checked candidate to finish")
-                return WorkerResult(
-                    ok=True, changed_files=changed, tokens_used=completion.total_tokens,
-                    model=completion.model, summary=str(payload.get("summary", "candidate ready")),
-                    execution_log="Candidate returned for authoritative outer gates; "
-                    "worker observations do not grant approval.",
-                    extra={"_candidate_tree": tree},
-                )
-            if repeated is not None:
-                rationale = payload.get("rationale")
-                if (not fresh_source or not isinstance(rationale, str)
-                        or not 0 < len(rationale.strip()) <= 240 or len(rationale) > 240):
-                    return _state.stop_repeated_failure(
-                        tokens=completion.total_tokens, model=completion.model,
-                    )
-                assert_outbound_clean(rationale, where="the different repair hypothesis")
-            if not isinstance(payload.get("operations"), list):
-                raise ValueError("candidate/edit actions require a list of operations")
-            ops = tuple(FileOp.from_dict(item) for item in payload.get("operations", ()))
-        except SecretInPayload as error:
-            return self._context_failure(error, tokens=completion.total_tokens)
-        except (OSError, GitError) as error:
-            return self._context_failure(error, tokens=completion.total_tokens)
-        except EditPlanNoChange:
+        if not isinstance(payload, dict):
+            raise ValueError("edit plan must be an object")
+        # Some JSON-mode models put the read action into the edit envelope.
+        # Accept a bounded, entirely read-only batch, never mixed read/write operations.
+        nested = payload.get("operations")
+        if (
+            "action" not in payload
+            and set(payload) <= {"summary", "rationale", "operations"}
+            and isinstance(nested, list)
+            and 1 <= len(nested) <= MAX_INSPECTIONS
+            and all(isinstance(row, dict) and row.get("op") == "inspect"
+                    and "action" not in row for row in nested)
+        ):
+            payload = {"action": "inspect", "requests": [
+                {key: value for key, value in row.items() if key != "op"} for row in nested
+            ]}
+        action = payload.get("action", "candidate")
+        if action not in {"candidate", "inspect", "investigate", "check", "edit", "finish"}:
+            raise ValueError("unsupported engineering action")
+        _state.action = action
+        if context.deadline_monotonic and time.monotonic() >= context.deadline_monotonic:
             return WorkerResult(
-                ok=False, error="worker_no_change",
-                summary="no implemented or checked candidate to finish",
-                tokens_used=completion.total_tokens,
+                ok=False, error="worker_deadline_exceeded",
+                summary="the shared deadline expired before applying the returned action",
+                execution_log="Late model output was retained; no action or write executed.",
+                tokens_used=completion.total_tokens, model=completion.model,
             )
-        except (ValueError, TypeError, KeyError) as error:
+        if action in {"inspect", "investigate", "check", "edit"} and not self.enable_continuations:
+            raise ValueError("this one-shot worker cannot request continuation actions")
+        return payload, action
+
+    def _handle_inspect_action(
+        self,
+        sandbox: GitSandbox,
+        context: WorkerContext,
+        _state: _EngineeringState,
+        payload: dict[str, Any],
+        completion: Any,
+    ) -> WorkerResult:
+        try:
+            raw_requests = payload.get("requests", [payload])
+            if (not isinstance(raw_requests, list) or not raw_requests
+                    or len(raw_requests) > MAX_INSPECTIONS
+                    or payload.get("operations", []) != []):
+                raise ValueError("inspection requires a bounded read-only request batch")
+            requests = [InspectionRequest.parse(row) for row in raw_requests]
+        except SecretInPayload as error:
             return WorkerResult(
                 ok=False,
-                summary="model returned an unusable edit plan",
-                execution_log=f"{type(error).__name__}: invalid action fields; no action was applied",
+                summary="unsafe inspection request refused",
+                execution_log=error.message,
                 tokens_used=completion.total_tokens,
                 worker_id=self.worker_id,
                 model=completion.model,
-                error="invalid_edit_plan",
+                error=error.code,
             )
+        except (ValueError, TypeError, KeyError) as error:
+            return WorkerResult(
+                ok=False, summary="model returned an unusable edit plan",
+                execution_log=f"Invalid read-only inspection request: {error}. "
+                "No tool or write executed. Each request needs gap (1-240 characters). "
+                'Use {"action":"inspect","tool":"grep","query":"function_name",'
+                '"path":"module.py","gap":"need the current definition"}. '
+                "Use action=inspect, not an edit operation; "
+                "do not repeat the invalid envelope.",
+                tokens_used=completion.total_tokens, worker_id=self.worker_id,
+                model=completion.model, error="invalid_edit_plan",
+                extra={"_recoverable_action": bool(_state.inspection_ids)
+                       and isinstance(raw_requests, list)
+                       and 0 < len(raw_requests) <= MAX_INSPECTIONS
+                       and payload.get("operations", []) == []
+                       and all(isinstance(row, dict) and row.get("operations", []) == []
+                               for row in raw_requests)},
+            )
+        if self.inspection_context is None:
+            raise ValueError("inspection is unavailable")
+        tree = sandbox.tree_digest()
+        identities = {(tree, request.identity) for request in requests}
+        if len(identities) != len(requests):
+            raise ValueError("ambiguous inspection batch repeats the same request")
+        remaining = MAX_INSPECTIONS - len(_state.inspection_ids)
+        refusal = (
+            f"Inspection batch refused: {len(requests)} reads requested, "
+            f"{remaining} inspections remain. Request no more than the remaining "
+            "allowance, or use current observations to edit/check/finish."
+            if len(requests) > remaining else
+            "Inspection batch refused: repeated arguments on unchanged source. "
+            "Reuse the existing observation, choose a new gap, or edit/check/finish."
+            if identities & _state.inspection_ids
+            else ""
+        )
+        if refusal:
+            return WorkerResult(
+                ok=False, error="inspection_request_refused", summary=refusal,
+                execution_log=refusal, tokens_used=completion.total_tokens,
+                model=completion.model, extra={"_recoverable_action": True},
+            )
+        observations = []
+        try:
+            for request in requests:
+                observation = self._observe_source(
+                    sandbox, context, request, _state, tree,
+                )
+                observations.append(observation)
+        except Exception as error:  # noqa: BLE001 - preserve completed evidence and spend
+            return self._context_failure(
+                error, tokens=completion.total_tokens,
+                receipts=[o.receipt for o in observations],
+            )
+        _state.inspection_ids.update(identities)
+        return WorkerResult(
+            ok=True, tokens_used=completion.total_tokens, model=completion.model,
+            execution_log="".join(
+                "INSPECTION " + json.dumps(o.receipt, sort_keys=True) + "\n"
+                for o in observations
+            ),
+            extra={
+                "_continue": True,
+                "_observation": "\nREAD-ONLY OBSERVATION:\n" + "\n".join(
+                    _model_observation(o.content) for o in observations
+                ),
+                "inspection_receipts": [o.receipt for o in observations],
+            },
+        )
 
+    def _handle_investigate_action(
+        self,
+        sandbox: GitSandbox,
+        context: WorkerContext,
+        _state: _EngineeringState,
+        payload: dict[str, Any],
+        completion: Any,
+    ) -> WorkerResult:
+        if _state.investigated or self.investigate_context is None:
+            raise ValueError("only one available investigation may precede a candidate")
+        query, gap = payload.get("query"), payload.get("gap")
+        tree = sandbox.tree_digest()
+        if (
+            not isinstance(query, str)
+            or not isinstance(gap, str)
+            or not 0 < len(query.strip()) <= 240
+            or not 0 < len(gap.strip()) <= 240
+            or payload.get("operations", []) != []
+        ):
+            raise ValueError("investigation requires a query, evidence gap and no edits")
+        try:
+            assert_outbound_clean(query + "\n" + gap, where="coder investigation request")
+            evidence = self.investigate_context(context, query.strip(), gap.strip())
+        except Exception as error:  # noqa: BLE001 - no edits have been applied
+            return WorkerResult(
+                ok=False,
+                summary="evidence investigation failed",
+                execution_log=getattr(error, "message", "investigation unavailable"),
+                tokens_used=completion.total_tokens,
+                worker_id=self.worker_id,
+                model=completion.model,
+                error=getattr(error, "code", "retrieval_unavailable"),
+            )
+        if not evidence:
+            return WorkerResult(
+                ok=False,
+                summary="investigation found no usable evidence",
+                tokens_used=completion.total_tokens,
+                worker_id=self.worker_id,
+                model=completion.model,
+                error="retrieval_insufficient_evidence",
+            )
+        if type(evidence) is not str:
+            raise TypeError("investigation result must be text")
+        assert_outbound_clean(evidence, where="coding investigation result")
+        _state.remember("investigation", tree, evidence)
+        _state.investigated = True
+        return WorkerResult(
+            ok=True, tokens_used=completion.total_tokens, model=completion.model,
+            extra={
+                "_continue": True,
+                "_observation": "\nINVESTIGATION RESULT (allowance used):\n" + evidence,
+            },
+        )
+
+    def _handle_finish_action(
+        self,
+        sandbox: GitSandbox,
+        _state: _EngineeringState,
+        payload: dict[str, Any],
+        completion: Any,
+    ) -> WorkerResult:
+        """Decide whether the current candidate tree may finish based on same-tree receipts."""
+        if payload.get("operations", []) != []:
+            raise ValueError("finish cannot include edits; use an edit or candidate batch")
+        changed = sandbox.changed_files()
+        tree = sandbox.tree_digest()
+        current = [row for row in _state.check_receipts if row["tree_digest"] == tree]
+        latest_verdict = _latest_hypothesis_verdict(_state.hypothesis_verifications, tree)
+        if latest_verdict is not None and latest_verdict.get("status") == "unknown":
+            return WorkerResult(
+                ok=False, error="execution_environment_unavailable",
+                summary="the current candidate hypothesis verification was not executed",
+                execution_log=_state.feedback or "Acceptance verification did not execute.",
+                tokens_used=completion.total_tokens, model=completion.model,
+                extra={"hypothesis_verification": latest_verdict},
+            )
+        if (any(not row["passed"] for row in current)
+                or (latest_verdict is not None
+                    and str(latest_verdict.get("status", "")).startswith("falsified_"))):
+            return WorkerResult(
+                ok=False, error="worker_validation_failed",
+                summary="the current candidate still fails a requested check",
+                execution_log=_state.feedback, tokens_used=completion.total_tokens,
+                model=completion.model,
+                extra=(
+                    {"hypothesis_verification": latest_verdict}
+                    if latest_verdict is not None else {}
+                ),
+            )
+        if not changed or not (_state.edit_rounds or current):
+            raise EditPlanNoChange("no implemented or checked candidate to finish")
+        return WorkerResult(
+            ok=True, changed_files=changed, tokens_used=completion.total_tokens,
+            model=completion.model, summary=str(payload.get("summary", "candidate ready")),
+            execution_log="Candidate returned for authoritative outer gates; "
+            "worker observations do not grant approval.",
+            extra={"_candidate_tree": tree},
+        )
+
+    def _validate_edit_payload(
+        self,
+        payload: dict[str, Any],
+        context: WorkerContext,
+        _state: _EngineeringState,
+        completion: Any,
+        repeated: str | None,
+        fresh_source: bool,
+        repeated_hyp_spec: dict[str, Any] | None,
+    ) -> WorkerResult | tuple[tuple[FileOp, ...], dict[str, str], dict[str, str] | None]:
+        """Validate repeated-failure rationale, falsifiable repair hypothesis, and edit ops."""
+        if repeated is not None:
+            rationale = payload.get("rationale")
+            if (not fresh_source or not isinstance(rationale, str)
+                    or not 0 < len(rationale.strip()) <= 240 or len(rationale) > 240):
+                return _state.stop_repeated_failure(
+                    tokens=completion.total_tokens, model=completion.model,
+                )
+            assert_outbound_clean(rationale, where="the different repair hypothesis")
+        if not isinstance(payload.get("operations"), list):
+            raise ValueError("candidate/edit actions require a list of operations")
+        causal_hypothesis: dict[str, str] = {}
+        for cond_key in ("change_condition", "preserve_condition"):
+            raw_cond = payload.get(cond_key)
+            if raw_cond is not None:
+                if not isinstance(raw_cond, str) or len(raw_cond) > 240:
+                    raise ValueError(f"{cond_key} must be a string up to 240 characters")
+                cleaned = raw_cond.strip()
+                if cleaned:
+                    assert_outbound_clean(cleaned, where=f"repair {cond_key}")
+                    causal_hypothesis[cond_key] = cleaned
+        is_repair_context = bool(
+            repeated is not None
+            or context.repair_memory
+            or context.revision_feedback
+            or _state.check_receipts
+            or _state.repair_pair
+        )
+        bound_hypothesis: dict[str, str] | None = None
+        if repeated is not None and repeated_hyp_spec is not None:
+            bound_hypothesis = _bind_hypothesis_prediction(causal_hypothesis, repeated_hyp_spec)
+            if bound_hypothesis is None:
+                return WorkerResult(
+                    ok=False, error="worker_no_progress",
+                    tokens_used=completion.total_tokens, model=completion.model,
+                    summary="repeated failure repair lacked a testable public-path prediction",
+                    execution_log=(
+                        "Repeated failure repair requires change_condition and "
+                        "preserve_condition naming declared public paths. "
+                        "No new candidate was applied."
+                    ),
+                )
+        elif is_repair_context and causal_hypothesis and self.capabilities["checks"]:
+            bound_hypothesis = _resolve_bound_hypothesis(
+                causal_hypothesis, None, _state.behavior_path_catalog, _state.repair_pair,
+            )
+        if (bound_hypothesis is not None
+                and _hypothesis_key(bound_hypothesis) in _state.falsified_hypotheses):
+            return WorkerResult(
+                ok=False, error="worker_no_progress",
+                tokens_used=completion.total_tokens, model=completion.model,
+                summary="repeated a previously falsified repair hypothesis",
+                execution_log=(
+                    "An earlier candidate already falsified this exact change_condition "
+                    "and preserve_condition pair. No new candidate was applied."
+                ),
+            )
+        ops = tuple(FileOp.from_dict(item) for item in payload.get("operations", ()))
+        return ops, causal_hypothesis, bound_hypothesis
+
+    def _apply_and_record_edits(
+        self,
+        *,
+        sandbox: GitSandbox,
+        context: WorkerContext,
+        guard: BoundaryGuard,
+        _state: _EngineeringState,
+        payload: dict[str, Any],
+        action: str,
+        ops: tuple[FileOp, ...],
+        causal_hypothesis: dict[str, str],
+        bound_hypothesis: dict[str, str] | None,
+        completion: Any,
+        output_limit: int,
+        current_tree: str,
+        focused_tree: str,
+    ) -> WorkerResult:
+        """Apply validated file ops atomically and decide the next step from tree receipts."""
         try:
             touched = apply_file_ops(sandbox, ops, guard=guard, reject_no_change=True)
             changed = sandbox.changed_files()
@@ -1552,8 +2022,8 @@ class ModelWorker:
                 "writes or old_text == new_text replacements. Address the previous gate "
                 "feedback with a substantive compact replacement; every replacement must "
                 "match the CURRENT source exactly once. No operations applied.",
-                tokens_used=completion.total_tokens,worker_id=self.worker_id,
-                model=completion.model,error="worker_no_change",
+                tokens_used=completion.total_tokens, worker_id=self.worker_id,
+                model=completion.model, error="worker_no_change",
                 extra={"_recoverable_action": self.enable_continuations and (
                     action == "edit" or bool(_state.observations)
                 )},
@@ -1571,7 +2041,7 @@ class ModelWorker:
             )
         except EditPlanMismatch as error:
             try:
-                resolved = _regular_edit_path(sandbox,error.path)
+                resolved = _regular_edit_path(sandbox, error.path)
                 text = sandbox.read_file(error.path) if resolved.is_file() else "(file absent)"
                 assert_outbound_clean(error.path + "\n" + text, where="stale edit feedback source")
                 query = "\n".join((
@@ -1581,7 +2051,7 @@ class ModelWorker:
                 view = source_view(text, query, limit=2400, focal_query=error.query)
                 _state.remember("stale_edit", sandbox.tree_digest(), error.path + "\n" + view)
             except Exception as context_error:  # noqa: BLE001 - never mask an unavailable source
-                return self._context_failure(context_error,tokens=completion.total_tokens)
+                return self._context_failure(context_error, tokens=completion.total_tokens)
             return WorkerResult(
                 ok=False, summary="edit plan does not match current files; no operations applied",
                 execution_log=f"An exact replacement must match once; matched {error.matches} "
@@ -1589,8 +2059,8 @@ class ModelWorker:
                 "The entire batch was rolled back. Regenerate all operations against the "
                 "original CURRENT SOURCE below, not a partially edited state. Copy only "
                 "contiguous visible lines; never invent omitted text (reference data):\n" + view,
-                tokens_used=completion.total_tokens,worker_id=self.worker_id,
-                model=completion.model,error="invalid_edit_plan",
+                tokens_used=completion.total_tokens, worker_id=self.worker_id,
+                model=completion.model, error="invalid_edit_plan",
                 extra={"_recoverable_action": self.enable_continuations and (
                     action == "edit" or bool(_state.observations)
                 )},
@@ -1607,12 +2077,13 @@ class ModelWorker:
                 error="invalid_edit_plan",
             )
         except (OSError, GitError) as error:
-            return self._context_failure(error,tokens=completion.total_tokens)
+            return self._context_failure(error, tokens=completion.total_tokens)
 
         generation = {
             "max_output_tokens": output_limit,
             "inference_profile": getattr(self.client, "inference_profile", "configured"),
             "edit_operations": dict(Counter(op.op for op in ops)),
+            **({"causal_hypothesis": causal_hypothesis} if causal_hypothesis else {}),
         }
         if not changed:
             return WorkerResult(
@@ -1641,6 +2112,8 @@ class ModelWorker:
             )
         _state.edited_trees.add(tree)
         _state.edit_rounds += 1
+        if bound_hypothesis is not None and self.capabilities["checks"]:
+            _state.active_hypothesis = {**bound_hypothesis, "tree_digest": tree}
         self._incomplete_caps.pop(context.step_id, None)
         return WorkerResult(
             ok=True,
@@ -1663,6 +2136,86 @@ class ModelWorker:
                     "note": "CURRENT CONTENT is refreshed. This edit is not approval.",
                 }) if action == "edit" else "",
             },
+        )
+
+    def _implement_once(
+        self,
+        sandbox: GitSandbox,
+        context: WorkerContext,
+        *,
+        _state: _EngineeringState,
+    ) -> WorkerResult:
+        guard = BoundaryGuard(boundary=context.bundle.boundary, meta=context.bundle.meta)
+        prepared = self._prepare_turn_prompt(sandbox, context, _state)
+        if isinstance(prepared, WorkerResult):
+            return prepared
+        prompt, current_tree, focused_tree, repeated, fresh_source, repeated_hyp_spec = prepared
+
+        dispatched = self._dispatch_model_turn(prompt, context)
+        if isinstance(dispatched, WorkerResult):
+            return dispatched
+        completion, output_limit = dispatched
+
+        try:
+            parsed = self._parse_model_action(completion, context, _state)
+            if isinstance(parsed, WorkerResult):
+                return parsed
+            payload, action = parsed
+
+            if action == "inspect":
+                return self._handle_inspect_action(sandbox, context, _state, payload, completion)
+            if action == "investigate":
+                return self._handle_investigate_action(sandbox, context, _state, payload, completion)
+            if action == "check":
+                request = CheckRequest.parse(payload)
+                return self._run_declared_check(
+                    sandbox, context, _state, request,
+                    tokens=completion.total_tokens, model=completion.model,
+                )
+            if action == "finish":
+                return self._handle_finish_action(sandbox, _state, payload, completion)
+
+            validated = self._validate_edit_payload(
+                payload, context, _state, completion, repeated, fresh_source, repeated_hyp_spec,
+            )
+            if isinstance(validated, WorkerResult):
+                return validated
+            ops, causal_hypothesis, bound_hypothesis = validated
+        except SecretInPayload as error:
+            return self._context_failure(error, tokens=completion.total_tokens)
+        except (OSError, GitError) as error:
+            return self._context_failure(error, tokens=completion.total_tokens)
+        except EditPlanNoChange:
+            return WorkerResult(
+                ok=False, error="worker_no_change",
+                summary="no implemented or checked candidate to finish",
+                tokens_used=completion.total_tokens,
+            )
+        except (ValueError, TypeError, KeyError) as error:
+            return WorkerResult(
+                ok=False,
+                summary="model returned an unusable edit plan",
+                execution_log=f"{type(error).__name__}: invalid action fields; no action was applied",
+                tokens_used=completion.total_tokens,
+                worker_id=self.worker_id,
+                model=completion.model,
+                error="invalid_edit_plan",
+            )
+
+        return self._apply_and_record_edits(
+            sandbox=sandbox,
+            context=context,
+            guard=guard,
+            _state=_state,
+            payload=payload,
+            action=action,
+            ops=ops,
+            causal_hypothesis=causal_hypothesis,
+            bound_hypothesis=bound_hypothesis,
+            completion=completion,
+            output_limit=output_limit,
+            current_tree=current_tree,
+            focused_tree=focused_tree,
         )
 
     def _estimate(self, prompt: str, output_tokens: int = 8192) -> int:
@@ -1768,6 +2321,10 @@ class ModelWorker:
                 + json.dumps(inputs, ensure_ascii=False, separators=(",", ":"))
                 + "\nInspect their interfaces if needed. Do not implement them again.\n\n"
             )
+        is_repair_turn = bool(context.revision_feedback or context.repair_memory or source_feedback)
+        # Prompt-caching friendly layout: place all static specification, rules and tool schemas
+        # strictly BEFORE dynamic CURRENT CONTENT and per-turn observations so multi-turn inner
+        # loops preserve a byte-identical prefix for provider KV cache hits.
         return (
             f"OBJECTIVE: {context.node.objective}\n"
             f"INTENT: {intent}\n\n"
@@ -1791,18 +2348,7 @@ class ModelWorker:
                 for c in criteria
             )
             + behavior_prompt
-            + (
-                "\nSCOPED REPAIR MEMORY (historical observations, not current source, "
-                "passed checks or approval):\n"
-                + json.dumps(repair_memory, ensure_ascii=False, separators=(",", ":"))
-                + "\nPreserve constraints established by executed checks while fixing the latest "
-                "issue. Review hypotheses are unverified, not extra requirements; discard a "
-                "hypothesis contradicted by source or execution. "
-                "A previous rejection can be wrong. "
-                "Revalidate all observations against the current source.\n"
-                if context.repair_memory else ""
-            )
-            + f"\n\nCURRENT CONTENT:\n{files or '(none)'}{feedback}\n\n"
+            + "\n\n"
             + (
                 f"Optional read-only inspections: at most {MAX_INSPECTIONS} total per attempt, "
                 "never repeat arguments on unchanged source. Every request needs gap "
@@ -1837,8 +2383,11 @@ class ModelWorker:
                     "inside this candidate, rather than another unchecked terminal patch. "
                     "A terminal repair with recorded executable failures is rechecked within "
                     "the same remaining check allowance; failures retain this candidate "
-                    "and return their actual output, not an approval.\n"
-                    if context.revision_feedback or context.repair_memory or source_feedback else
+                    "and return their actual output, not an approval. "
+                    'Before editing, optionally state concise "change_condition" and '
+                    '"preserve_condition" (<=240 chars each) distinguishing the new behavior '
+                    "from preserved invariants.\n"
+                    if is_repair_turn else
                     "For a simple change, return the terminal operations object below directly.\n"
                 )
                 if self.enable_continuations else "One-shot: return one terminal edit batch; "
@@ -1862,6 +2411,18 @@ class ModelWorker:
             'Other operations: {"op":"write","path":"...","content":"complete file"}, '
             '{"op":"delete","path":"..."}. Only writable paths are allowed.'
             + f"\nSTEP: {context.step_id} (attempt {context.attempt})\n"
+            + (
+                "\nSCOPED REPAIR MEMORY (historical observations, not current source, "
+                "passed checks or approval):\n"
+                + json.dumps(repair_memory, ensure_ascii=False, separators=(",", ":"))
+                + "\nPreserve constraints established by executed checks while fixing the latest "
+                "issue. Review hypotheses are unverified, not extra requirements; discard a "
+                "hypothesis contradicted by source or execution. "
+                "A previous rejection can be wrong. "
+                "Revalidate all observations against the current source.\n"
+                if context.repair_memory else ""
+            )
+            + f"\nCURRENT CONTENT:\n{files or '(none)'}{feedback}\n"
         )
 
 

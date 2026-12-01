@@ -389,6 +389,39 @@ def test_scoped_failure_history_defers_initial_retrieval_but_allows_new_investig
     assert "The empty-input consumer requires zero." in model.calls[1][-1].content
 
 
+@pytest.mark.parametrize("mode", ["repair_branch", "revision_feedback"])
+def test_repair_branch_and_revision_feedback_defer_redundant_initial_retrieval(environment, mode):
+    box, context = environment
+    if mode == "repair_branch":
+        repair_node = replace(
+            context.node,
+            revision_of=context.node.node_id,
+            extra={**context.node.extra, "repair_root_spec_digest": context.bundle.digest()},
+        )
+        context = replace(context, node=repair_node, attempt=1, repair_memory=())
+    else:
+        context = replace(
+            context, attempt=2, revision_feedback="GoalAudit REVISE: preserve empty input.",
+            repair_memory=(),
+        )
+    model = Controller([
+        {"action": "investigate", "query": "empty-input contract",
+         "gap": "need a targeted lookup only if requested"},
+        edit(CORRECT_IMPLEMENTATION, terminal=True),
+    ])
+    worker = build_model_worker(model)
+
+    def initial(_context):
+        raise AssertionError("redundant initial retrieval must not dispatch on repair branches")
+
+    worker.reference_context = initial
+    worker.investigate_context = lambda _ctx, _q, _g: "Targeted fact: empty input returns zero."
+    result = worker.implement(box, context)
+    assert result.ok and box.read_file(TARGET) == CORRECT_IMPLEMENTATION
+    assert "SCOPED CONTEXT REUSE" in model.calls[0][-1].content
+    assert "Targeted fact: empty input returns zero." in model.calls[1][-1].content
+
+
 def test_terminal_repair_is_checked_and_continues_on_same_failed_candidate(environment):
     box, context = environment
     context = replace(context, attempt=2, repair_memory=({

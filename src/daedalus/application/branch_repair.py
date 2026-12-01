@@ -666,7 +666,7 @@ def ensure_goal_delivery(owner: Any, pool: Any, result: Any) -> bool:
             child.budget.on_record = child._record_model_usage
             child.register_spec()
             child.assert_spec_may_run()
-            with owner.budget.reservation(0, headroom=final_reserve):
+            with owner.budget.reservation(0, headroom=final_reserve, pool="review"):
                 child.create_run(base_ref=staging.run_branch)
                 child_result = child.run()
         except Exception as error:  # noqa: BLE001 - approvals/environment are not repair hypotheses

@@ -463,8 +463,14 @@ class BoundarySpec:
     dependency_manifest: str = ""
     lock_file: str = ""
     #: Spec §7.1: which process-isolation mechanism this task requires.
-    #: "auto" takes the strongest available; an explicit level that is unavailable is refused.
+    #: "auto" takes the strongest available; "auto-strict" requires kernel/container isolation
+    #: and refuses to silently fall back to host-process; explicit levels refuse if unavailable.
     isolation: str = "auto"
+    #: Optional blast-radius ceilings (0 disables). Enforced deterministically in Tier-1 so
+    #: low-risk fast-path tasks cannot silently rewrite or delete large swaths of a repository.
+    max_files_changed: int = 0
+    max_lines_deleted: int = 0
+    max_diff_lines: int = 0
     schema_version: int = SPEC_SCHEMA_VERSION
     version: int = 1
     created_at: str = field(default_factory=utc_now)
@@ -500,11 +506,14 @@ class BoundarySpec:
                 raise SpecError(f"SPEC-03 {name} must be positive")
         if self.cpu_limit <= 0:
             raise SpecError("SPEC-03 cpu_limit must be positive")
-        if self.isolation not in {"auto", "host-process", "seatbelt", "container"}:
+        if self.isolation not in {"auto", "auto-strict", "host-process", "seatbelt", "container"}:
             raise SpecError(
-                "SPEC-03 isolation must be one of auto, host-process, seatbelt, container; "
-                f"got {self.isolation!r}"
+                "SPEC-03 isolation must be one of auto, auto-strict, host-process, seatbelt, "
+                f"container; got {self.isolation!r}"
             )
+        for name in ("max_files_changed", "max_lines_deleted", "max_diff_lines"):
+            if int(getattr(self, name)) < 0:
+                raise SpecError(f"SPEC-03 {name} must be non-negative")
 
     def allows_path(self, path: str) -> bool:
         normalised = normalize_path(path)
@@ -541,6 +550,21 @@ class BoundarySpec:
             "dependency_manifest": self.dependency_manifest,
             "lock_file": self.lock_file,
             "isolation": self.isolation,
+            **(
+                {"max_files_changed": self.max_files_changed}
+                if self.max_files_changed > 0
+                else {}
+            ),
+            **(
+                {"max_lines_deleted": self.max_lines_deleted}
+                if self.max_lines_deleted > 0
+                else {}
+            ),
+            **(
+                {"max_diff_lines": self.max_diff_lines}
+                if self.max_diff_lines > 0
+                else {}
+            ),
             "created_at": self.created_at,
         }
 
@@ -563,6 +587,9 @@ class BoundarySpec:
             dependency_manifest=str(raw.get("dependency_manifest", "")),
             lock_file=str(raw.get("lock_file", "")),
             isolation=str(raw.get("isolation", "auto")),
+            max_files_changed=int(raw.get("max_files_changed", 0)),
+            max_lines_deleted=int(raw.get("max_lines_deleted", 0)),
+            max_diff_lines=int(raw.get("max_diff_lines", 0)),
             schema_version=int(raw.get("schema_version", SPEC_SCHEMA_VERSION)),
             version=int(raw.get("spec_version", 1)),
             created_at=str(raw.get("created_at") or utc_now()),

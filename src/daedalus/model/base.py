@@ -141,6 +141,8 @@ class TokenBudget:
         self._scope = ContextVar(f"token-budget-{id(self)}", default=("", 0))
         self._step_usage: dict[tuple[str, int], int] = {("", 0): step_used}
         self._reserved: dict[tuple[str, int], int] = {}
+        self._step_caps: dict[tuple[str, int], int] = {}
+        self._pool_reservations: dict[str, list[_TokenReservation]] = {}
 
     @property
     def step_used(self) -> int:
@@ -152,42 +154,97 @@ class TokenBudget:
         with self._lock:
             self._step_usage[self._scope.get()] = value
 
+    def _effective_step_limit_locked(self, scope: tuple[str, int]) -> int:
+        cap = self._step_caps.get(scope)
+        return min(self.max_tokens_per_step, cap) if cap is not None else self.max_tokens_per_step
+
+    def _pool_reserved_locked(self, scope: tuple[str, int] | None = None) -> int:
+        total = 0
+        for items in self._pool_reservations.values():
+            peak = max(
+                (t.headroom for t in items if t.active and (scope is None or t.scope == scope)),
+                default=0,
+            )
+            total += peak
+        return total
+
+    def _pool_delta_locked(
+        self, pool: str, headroom: int, scope: tuple[str, int] | None = None,
+    ) -> int:
+        if not pool or headroom <= 0:
+            return headroom
+        current_peak = max(
+            (
+                t.headroom
+                for t in self._pool_reservations.get(pool, ())
+                if t.active and (scope is None or t.scope == scope)
+            ),
+            default=0,
+        )
+        return max(0, headroom - current_peak)
+
     @contextmanager
-    def step_scope(self, step_id: str, attempt: int):
-        """Bind this thread/task to an existing attempt without resetting its usage."""
+    def step_scope(self, step_id: str, attempt: int, *, max_tokens: int | None = None):
+        """Bind this thread/task to an existing attempt without resetting its usage.
+
+        Optional `max_tokens` tightens this attempt's step limit (e.g. decaying retry cap)
+        and can never raise it above `self.max_tokens_per_step`.
+        """
         if not isinstance(step_id, str) or type(attempt) is not int or attempt < 0:
             raise ValueError("invalid token budget attempt identity")
-        token = self._scope.set((step_id, attempt))
+        if max_tokens is not None and (type(max_tokens) is not int or max_tokens <= 0):
+            raise ValueError("attempt step cap must be a positive integer")
+        scope = (step_id, attempt)
+        if max_tokens is not None:
+            with self._lock:
+                existing = self._step_caps.get(scope)
+                tightened = min(self.max_tokens_per_step, max_tokens)
+                self._step_caps[scope] = min(existing, tightened) if existing is not None else tightened
+        token = self._scope.set(scope)
         try:
             yield self
         finally:
             self._scope.reset(token)
 
-    def check(self, estimated: int = 0) -> None:
-        if type(estimated) is not int or estimated < 0:
+    def additional_headroom(self, headroom: int, *, pool: str = "") -> int:
+        """Return the net extra tokens needed to reserve `headroom` inside `pool`."""
+        if type(headroom) is not int or headroom < 0:
+            raise ValueError("headroom must be a nonnegative integer")
+        with self._lock:
+            scope = self._scope.get()
+            return max(
+                self._pool_delta_locked(pool, headroom, scope),
+                self._pool_delta_locked(pool, headroom, None),
+            )
+
+    def check(self, estimated: int = 0, *, headroom: int = 0, pool: str = "") -> None:
+        if any(type(n) is not int or n < 0 for n in (estimated, headroom)):
             raise ValueError("token estimate must be a nonnegative integer")
         with self._lock:
-            self._check_locked(estimated)
+            self._check_locked(estimated, headroom=headroom, pool=pool)
 
-    def _check_locked(self, estimated: int) -> None:
+    def _check_locked(self, estimated: int, *, headroom: int = 0, pool: str = "") -> None:
         scope = self._scope.get()
+        step_limit = self._effective_step_limit_locked(scope)
         step_used = self._step_usage.get(scope, 0)
-        step_reserved = self._reserved.get(scope, 0)
-        run_reserved = sum(self._reserved.values())
-        if step_used + step_reserved + estimated > self.max_tokens_per_step:
+        step_reserved = self._reserved.get(scope, 0) + self._pool_reserved_locked(scope)
+        run_reserved = sum(self._reserved.values()) + self._pool_reserved_locked(None)
+        step_add = estimated + self._pool_delta_locked(pool, headroom, scope)
+        run_add = estimated + self._pool_delta_locked(pool, headroom, None)
+        if step_used + step_reserved + step_add > step_limit:
             raise ModelBudgetExceeded(
                 f"per-step token budget would be exceeded: "
-                f"{step_used}+{step_reserved}+{estimated} > "
-                f"{self.max_tokens_per_step}",
+                f"{step_used}+{step_reserved}+{step_add} > "
+                f"{step_limit}",
                 used=step_used,
                 reserved=step_reserved,
-                limit=self.max_tokens_per_step,
+                limit=step_limit,
                 scope="step",
             )
-        if self.run_used + run_reserved + estimated > self.max_tokens_per_run:
+        if self.run_used + run_reserved + run_add > self.max_tokens_per_run:
             raise ModelBudgetExceeded(
                 f"per-run token budget would be exceeded: "
-                f"{self.run_used}+{run_reserved}+{estimated} > "
+                f"{self.run_used}+{run_reserved}+{run_add} > "
                 f"{self.max_tokens_per_run}",
                 used=self.run_used,
                 reserved=run_reserved,
@@ -196,14 +253,29 @@ class TokenBudget:
             )
 
     @contextmanager
-    def reservation(self, estimated: int, *, headroom: int = 0):
-        """Reserve under the same lock as admission; every exit releases unused tokens."""
+    def reservation(self, estimated: int, *, headroom: int = 0, pool: str = ""):
+        """Reserve under the same lock as admission; every exit releases unused tokens.
+
+        When `pool` is named (e.g. ``pool="review"``), `estimated` stays strictly additive
+        while concurrent `headroom` reserves in the same pool share their maximum peak so
+        overlapping review reserves do not double-lock the same headroom.
+        """
         if any(type(n) is not int or n < 0 for n in (estimated, headroom)):
             raise ValueError("token reservations must be nonnegative integers")
-        ticket = _TokenReservation(self._scope.get(), estimated + headroom)
+        scope = self._scope.get()
+        additive = estimated if pool else (estimated + headroom)
+        ticket = _TokenReservation(
+            scope=scope,
+            amount=additive,
+            headroom=headroom if pool else 0,
+            pool=pool,
+        )
         with self._lock:
-            self._check_locked(ticket.amount)
-            self._reserved[ticket.scope] = self._reserved.get(ticket.scope, 0) + ticket.amount
+            self._check_locked(estimated, headroom=headroom, pool=pool)
+            if additive:
+                self._reserved[scope] = self._reserved.get(scope, 0) + additive
+            if pool and headroom:
+                self._pool_reservations.setdefault(pool, []).append(ticket)
         try:
             yield ticket
         finally:
@@ -212,9 +284,17 @@ class TokenBudget:
 
     def _release_locked(self, ticket: _TokenReservation) -> None:
         if ticket.active:
-            self._reserved[ticket.scope] -= ticket.amount
-            if not self._reserved[ticket.scope]:
-                del self._reserved[ticket.scope]
+            if ticket.amount:
+                self._reserved[ticket.scope] = self._reserved.get(ticket.scope, 0) - ticket.amount
+                if self._reserved.get(ticket.scope, 0) <= 0:
+                    self._reserved.pop(ticket.scope, None)
+            if ticket.pool and ticket.headroom:
+                bucket = self._pool_reservations.get(ticket.pool)
+                if bucket is not None:
+                    with suppress(ValueError):
+                        bucket.remove(ticket)
+                    if not bucket:
+                        del self._pool_reservations[ticket.pool]
             ticket.active = False
 
     def record(
@@ -276,20 +356,22 @@ class TokenBudget:
 
     def reset_step(self) -> None:
         with self._lock:
-            if self._reserved.get(self._scope.get(), 0):
+            scope = self._scope.get()
+            if self._reserved.get(scope, 0) or self._pool_reserved_locked(scope):
                 raise RuntimeError("cannot reset an attempt with in-flight model calls")
             self.step_used = 0
 
     def describe(self) -> dict[str, int]:
         with self._lock:
+            scope = self._scope.get()
             return {
-                "step_used": self.step_used,
+                "step_used": self._step_usage.get(scope, 0),
                 "run_used": self.run_used,
-                "max_tokens_per_step": self.max_tokens_per_step,
+                "max_tokens_per_step": self._effective_step_limit_locked(scope),
                 "max_tokens_per_run": self.max_tokens_per_run,
                 "calls": self.calls,
-                "step_reserved": self._reserved.get(self._scope.get(), 0),
-                "run_reserved": sum(self._reserved.values()),
+                "step_reserved": self._reserved.get(scope, 0) + self._pool_reserved_locked(scope),
+                "run_reserved": sum(self._reserved.values()) + self._pool_reserved_locked(None),
             }
 
 
@@ -298,6 +380,8 @@ class _TokenReservation:
     scope: tuple[str, int]
     amount: int
     active: bool = True
+    headroom: int = 0
+    pool: str = ""
 
 
 def budgeted_completion(
@@ -307,6 +391,7 @@ def budgeted_completion(
     budget: TokenBudget | None = None,
     estimated: int | None = None,
     headroom: int = 0,
+    headroom_pool: str = "",
     **options,
 ) -> Completion:
     """One dispatch, one usage settlement, including a failed/incomplete response.
@@ -342,7 +427,7 @@ def budgeted_completion(
             sum(len(message.content) for message in messages) + options.get("max_tokens", 4096) + 64
         )
     )
-    with budget.reservation(estimate, headroom=headroom) as ticket:
+    with budget.reservation(estimate, headroom=headroom, pool=headroom_pool) as ticket:
         try:
             completion = dispatch()
         except Exception as error:

@@ -41,9 +41,8 @@
   window.DaedalusEngineering = {render,knownTokens,hasUnknownUsage};
   async function init() {
     const root=document.getElementById("engineering-eval"); if(!root) return;
-    root.addEventListener("toggle",()=>{if(root.open)root.scrollIntoView({block:"start"});});
     const $=id=>document.getElementById(id);
-    let catalog=[],job=null,timer=null,submitting=false,errorText="";
+    let catalog=[],job=null,timer=null,submitting=false,errorText="",loaded=false,loading=null;
     async function api(path,body) {
       const response=await fetch(path,{cache:"no-store",headers:{"Content-Type":"application/json"},...(body===undefined?{}:{method:"POST",body:JSON.stringify(body)})});
       const data=await response.json(); if(!response.ok) throw Error(typeof data.detail==="string"?data.detail:"请求未完成，请查看运行环境和模型设置"); return data;
@@ -56,8 +55,8 @@
       const protocol=job?.request ? ` · 实际模式：${job.effective_inference_profile||job.request.inference_profile||"configured"} · 系列上限 ${format(job.request.series_tokens)} tokens` : "";
       $("engineering-status").textContent=errorText || (job ? `${STATES[job.status]||job.status} · ${view.count} / ${view.total} 组已测 · ${job.model||""}${protocol}` : "尚未运行。可先查看已有记录。");
       $("engineering-downloads").innerHTML=job?.report ? ["report.html","report.json","trials.csv","protocol.json"].map(name=>`<a class="button ghost small" target="_blank" rel="noopener" href="/api/engineering-evaluations/${encodeURIComponent(job.job_id)}/artifacts/${name}">${esc(name)}</a>`).join("") : "";
-      if(timer) clearTimeout(timer);
-      if(active) timer=setTimeout(()=>void refresh().catch(showError),2000);
+      if(timer) { clearTimeout(timer); timer=null; }
+      if(active && root.open) timer=setTimeout(()=>void refresh().catch(showError),2000);
     }
     function showError(error){errorText=error.message;$("engineering-status").textContent=errorText;$("engineering-start").disabled=submitting||Boolean(job&&["QUEUED","RUNNING","CANCELLING"].includes(job.status));}
     async function refresh() {
@@ -72,7 +71,27 @@
       let selected=null;try{selected=localStorage.getItem(KEY);}catch(_){}
       const row=data.jobs.find(j=>j.job_id===selected)||data.jobs[0];
       if(row){job=row;$("engineering-history").value=row.job_id;await refresh();}else paint();
+      loaded=true;
     }
+    function ensureLoaded() {
+      if(loaded) {
+        if(job && ["QUEUED","RUNNING","CANCELLING"].includes(job.status)) return refresh().catch(showError);
+        return Promise.resolve();
+      }
+      if(!loading) {
+        loading=load().catch(showError).finally(()=>{loading=null;});
+      }
+      return loading;
+    }
+    root.addEventListener("toggle",()=>{
+      if(root.open){
+        void ensureLoaded();
+        if(typeof root.scrollIntoView==="function") root.scrollIntoView({block:"start"});
+      } else if(timer) {
+        clearTimeout(timer);
+        timer=null;
+      }
+    });
     $("engineering-start").addEventListener("click",async()=>{
       if(submitting) return;
       const cases=[...$("engineering-cases").querySelectorAll("input:checked")].map(input=>input.value);
@@ -86,11 +105,19 @@
         await refresh();
       }catch(error){showError(error);}finally{submitting=false;paint();}
     });
-    $("engineering-refresh").addEventListener("click",()=>void(job?refresh():load()).catch(showError));
+    $("engineering-refresh").addEventListener("click",()=>void(loaded?(job?refresh():load()).catch(showError):ensureLoaded()));
     $("engineering-cancel").addEventListener("click",async()=>{if(!job)return;try{await api("/api/engineering-evaluations/"+encodeURIComponent(job.job_id)+"/cancel",{});await refresh();}catch(error){showError(error);}});
     $("engineering-history").addEventListener("change",async()=>{const id=$("engineering-history").value;if(!id)return;job={job_id:id};try{localStorage.setItem(KEY,id);}catch(_){}await refresh().catch(showError);});
-    await load().catch(showError);
-    if(window.location.hash==="#engineering-eval"){root.open=true;root.scrollIntoView({block:"start"});}
+    const openForHash=()=>{
+      if(window.location.hash==="#engineering-eval"){
+        root.open=true;
+        void ensureLoaded();
+        if(typeof root.scrollIntoView==="function") root.scrollIntoView({block:"start"});
+      }
+    };
+    if(typeof window.addEventListener==="function") window.addEventListener("hashchange",openForHash);
+    if(root.open) void ensureLoaded();
+    else openForHash();
   }
   document.addEventListener("DOMContentLoaded",()=>void init());
 })();

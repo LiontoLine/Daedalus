@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from daedalus.application import realwork
-from daedalus.config import Settings, WorkspaceSettings
+from daedalus.config import ConfigError, ServiceSettings, Settings, WorkspaceSettings
 from daedalus.infrastructure.git_sandbox import _git
 from daedalus.service.app import create_app
 from daedalus.model.base import Message
@@ -66,7 +66,10 @@ def test_hidden_upstream_patch_is_absent_until_independent_evaluation(
 def test_realwork_reads_never_construct_clients_and_requests_cannot_raise_caps(tmp_path,monkeypatch):
     import daedalus.service.realwork_routes as routes
     monkeypatch.setattr(routes,"catalog",lambda:[])
-    app = create_app(Settings(workspace=WorkspaceSettings(root=str(tmp_path/"workspace"))))
+    app = create_app(Settings(
+        workspace=WorkspaceSettings(root=str(tmp_path/"workspace")),
+        service=ServiceSettings(enable_realwork_research=True),
+    ))
     calls = []
     monkeypatch.setattr(app.state.daedalus,"build_model_client",lambda role:calls.append(role))
     with TestClient(app) as client:
@@ -87,7 +90,10 @@ def test_frozen_study_receipt_prevents_any_paid_rerun(tmp_path,monkeypatch):
     existing=workspace/"realwork-evaluations/realwork_old/job.json"
     existing.parent.mkdir(parents=True)
     existing.write_text(json.dumps({"job_id":"realwork_old","status":"RUNNING","session_id":"old"}))
-    app=create_app(Settings(workspace=WorkspaceSettings(root=str(workspace))))
+    app=create_app(Settings(
+        workspace=WorkspaceSettings(root=str(workspace)),
+        service=ServiceSettings(enable_realwork_research=True),
+    ))
     calls=[]
     monkeypatch.setattr(app.state.daedalus,"build_model_client",lambda role:calls.append(role))
     with TestClient(app) as client:
@@ -124,7 +130,10 @@ def test_budget_phase_only_admits_never_dispatched_arms_once(tmp_path,monkeypatc
     (prior/"job.json").write_text(json.dumps({"job_id":"realwork_initial","status":"INCOMPLETE","session_id":"old"}))
     (prior/"results/report.json").write_text(json.dumps({"protocol_sha256":"frozen","trials":[{"case":"x","arm":"model","dispatched_model_calls":1}]}))
     (prior/"results/series-usage.json").write_text(json.dumps({"call_records":[{"usage_available":True,"prompt_tokens":100,"completion_tokens":50}]}))
-    app=create_app(Settings(workspace=WorkspaceSettings(root=str(workspace))))
+    app=create_app(Settings(
+        workspace=WorkspaceSettings(root=str(workspace)),
+        service=ServiceSettings(enable_realwork_research=True),
+    ))
     model=SimpleNamespace(model="deepseek-flash",for_profile=lambda _:SimpleNamespace(model="deepseek-flash"))
     monkeypatch.setattr(app.state.daedalus,"build_model_client",lambda role:model)
     observed=[]
@@ -200,7 +209,10 @@ def test_optimization_refuses_prior_cases_or_duplicate_receipts_before_model(tmp
     monkeypatch.setattr(realwork, "PROJECT", tmp_path)
     monkeypatch.setattr(routes, "catalog", lambda:[{"case":"old"}])
     workspace = tmp_path / "workspace"
-    app = create_app(Settings(workspace=WorkspaceSettings(root=str(workspace))))
+    app = create_app(Settings(
+        workspace=WorkspaceSettings(root=str(workspace)),
+        service=ServiceSettings(enable_realwork_research=True),
+    ))
     calls = []
     monkeypatch.setattr(app.state.daedalus, "build_model_client", lambda role:calls.append(role))
     with TestClient(app) as client:
@@ -270,7 +282,10 @@ def test_contract_check_uses_only_unspent_existing_cap_and_never_reopens(tmp_pat
     row["contract_qualification"]["hidden_original"]={"passed":False,"complete":True,"executed":1,"evidence_kind":"native_runner_counters"}
     (data/"diagnostics/fresh-smoke-cases.json").write_text(json.dumps([row]))
     monkeypatch.setattr(routes,"DATA",data)
-    app=create_app(Settings(workspace=WorkspaceSettings(root=str(workspace))))
+    app=create_app(Settings(
+        workspace=WorkspaceSettings(root=str(workspace)),
+        service=ServiceSettings(enable_realwork_research=True),
+    ))
     model=SimpleNamespace(model="deepseek-flash",for_profile=lambda _:SimpleNamespace(model="deepseek-flash"))
     clients=[]
     monkeypatch.setattr(app.state.daedalus,"build_model_client",lambda role:(clients.append(role),model)[1])
@@ -579,3 +594,116 @@ def test_native_public_and_hidden_evaluation_never_falls_back_to_host(
         assert not outcome["public_passed"] and not outcome["heldout_passed"]
         assert commands == [["python3", "verify_public.py"], ["python3", "verify_hidden.py"]]
     assert not marker.exists()
+
+
+def test_default_service_reads_realwork_history_without_enabling_research_executor(
+    tmp_path, monkeypatch
+):
+    """Ordinary workbench mode reads historical receipts but never mounts or dispatches realwork."""
+    workspace = tmp_path / "workspace"
+    job = workspace / "realwork-evaluations/realwork_archived"
+    results = job / "results"
+    results.mkdir(parents=True)
+    (job / "job.json").write_text(
+        json.dumps({"job_id": "realwork_archived", "status": "COMPLETE", "session_id": "old"})
+    )
+    (results / "report.json").write_text(json.dumps({"status": "COMPLETE", "trials": []}))
+
+    app = create_app(Settings(workspace=WorkspaceSettings(root=str(workspace))))
+    calls = []
+    monkeypatch.setattr(app.state.daedalus, "build_model_client", lambda role: calls.append(role))
+    with TestClient(app) as client:
+        health = client.get("/api/health").json()
+        assert "realwork_research" not in health["enabled_components"]
+        assert "application/realwork.py" not in health["startup_source_sha256"]
+        assert "service/realwork_routes.py" not in health["startup_source_sha256"]
+        assert "service/realwork_history_routes.py" in health["startup_source_sha256"]
+        assert "service/requirement_routes.py" in health["startup_source_sha256"]
+
+        # Historical reads stay available.
+        listing = client.get("/api/realwork-evaluations")
+        assert listing.status_code == 200
+        assert [row["job_id"] for row in listing.json()["jobs"]] == ["realwork_archived"]
+        detail = client.get("/api/realwork-evaluations/realwork_archived")
+        assert detail.status_code == 200
+        assert detail.json()["report"]["status"] == "COMPLETE"
+        report = client.get("/api/realwork-evaluations/realwork_archived/artifacts/report.json")
+        assert report.status_code == 200
+
+        # Research execution endpoints are not mounted and never construct a model client.
+        for endpoint in ("/api/realwork-evaluations", "/api/realwork-evaluations/remaining"):
+            assert client.post(endpoint, json={"confirm_paid_calls": True}).status_code == 405, endpoint
+        for endpoint in (
+            "/api/realwork-optimization",
+            "/api/realwork-contract-check",
+            "/api/realwork-cycle",
+            "/api/realwork-development-replays",
+            "/api/realwork-validation-batches",
+            "/api/realwork-evaluations/realwork_archived/cancel",
+        ):
+            assert client.post(endpoint, json={"confirm_paid_calls": True}).status_code == 404, endpoint
+        assert not calls
+
+
+def test_enabling_realwork_research_fails_closed_when_component_is_uninstalled(
+    tmp_path, monkeypatch
+):
+    """Opting in to an uninstalled research component fails startup closed, never silently."""
+    import builtins
+
+    real_import = builtins.__import__
+
+    def block_realwork_routes(name, *args, **kwargs):
+        if name == "daedalus.service.realwork_routes":
+            raise ModuleNotFoundError("No module named 'daedalus.service.realwork_routes'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", block_realwork_routes)
+    with pytest.raises(ConfigError, match="realwork research component is not installed"):
+        create_app(
+            Settings(
+                workspace=WorkspaceSettings(root=str(tmp_path / "ws")),
+                service=ServiceSettings(enable_realwork_research=True),
+            )
+        )
+
+
+def test_startup_manifest_is_strict_for_enabled_components_and_independent_of_disabled_ones(
+    tmp_path,
+):
+    """Missing core/enabled files fail startup closed; disabled realwork files are not required."""
+    import shutil
+
+    from daedalus.service.startup_manifest import (
+        CORE_SOURCE_FILES,
+        OPTIONAL_COMPONENT_FILES,
+        collect_startup_source_sha256,
+    )
+
+    package_root = Path(__file__).resolve().parents[1] / "src/daedalus"
+    copy_root = tmp_path / "daedalus"
+    shutil.copytree(package_root, copy_root, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+
+    # Physically remove all optional realwork research modules.
+    for rel in OPTIONAL_COMPONENT_FILES["realwork_research"]:
+        (copy_root / rel).unlink()
+
+    # Without realwork_research enabled, startup fingerprint succeeds strictly.
+    hashes = collect_startup_source_sha256(
+        copy_root, ("benchmark", "engineering", "review", "verification")
+    )
+    assert set(CORE_SOURCE_FILES) <= set(hashes)
+    assert "application/realwork.py" not in hashes
+
+    # Enabling realwork_research when its files are missing MUST fail closed.
+    with pytest.raises(FileNotFoundError):
+        collect_startup_source_sha256(
+            copy_root, ("benchmark", "engineering", "review", "verification", "realwork_research")
+        )
+
+    # Removing a core file MUST also fail closed — never ignored.
+    (copy_root / "service/requirement_routes.py").unlink()
+    with pytest.raises(FileNotFoundError):
+        collect_startup_source_sha256(
+            copy_root, ("benchmark", "engineering", "review", "verification")
+        )

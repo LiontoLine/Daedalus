@@ -1,8 +1,25 @@
 # 更新记录
 
-## 未发布
+## v0.2.0 (2026-12-01)
 
-[本次 GitHub 提交说明：现有 `Daedalus-main` 与此前三份开发包的差异](docs/release-notes-2026-11.md)
+> 本次大版本更新聚焦 **可证伪修复假设闭环、动态预算与隔离硬化、默认工作台瘦身与研究组件解耦**，同时完整保留 `ab5db1e` 的 Ubuntu 容器验收修复与全套确定性门禁契约。
+
+### 可证伪修复假设、动态预算与隔离硬化
+
+- **可证伪修复假设闭环**：同一冻结行为项反复失败时，编码内环显式绑定可证伪的 `change_path` / `preserve_path` 假设，并以同树原生验收收据逐路径核验，明确区分“只修新路径”“新旧均通过”“验收未执行”；普通单步成功路径不增加模型调用。
+- **动态复杂度预算与上下文复用**：新增四层动态步数/预算策略（`budget_policy.py`），并在隔离修复分支与修订反馈重试中延迟冗余初始检索（`SCOPED CONTEXT REUSE`），减少无谓上下文开销。
+- **隔离与边界硬化**：新增 `auto-strict` 隔离模式（缺失内核或容器强隔离驱动时 fail-closed 拒绝回退到 `host-process`）；强化命令边界规则与可选扩散半径门禁（`max_files_changed` / `max_lines_deleted` / `max_diff_lines`）；macOS Seatbelt 优先解析真实 Python 解释器避免 `xcrun` shim 干扰。
+
+### 默认工作台瘦身与架构模块化
+
+- **清理死代码与空壳模板**：移除未使用的 `_run_status()`、`.modules`/`.module-card` 样式及 4 个空壳模板（`intake.html`、`planning.html`、`execution.html`、`audit.html`），统一 `atomic_json()` 到基础设施层并统一执行页与独立审批页的签名提交逻辑。
+- **评测面板按需加载**：`engineering.js` 与 `review-evaluation.js` 改为展开面板或锚点访问时按需加载，普通对话工作台初始化不再发送实验目录与历史请求。
+- **私有研究执行器解耦与严格启动清单**：将依赖本地私有研究数据的 `realwork_routes.py` 改为显式可选组件（`service.enable_realwork_research` / `DAEDALUS_ENABLE_REALWORK_RESEARCH`，默认关闭）；默认模式下保留历史收据只读查询（`realwork_history_routes.py`），绝不加载研究执行器或构造模型客户端。新增 `startup_manifest.py`，仅对核心模块与已启用可选组件严格计算启动源码摘要（缺失仍 fail-closed）。
+- **服务与编码内核拆分**：提取 `job_dispatch.py` 统一实验作业准入收据流程；将 `service/app.py` 拆分为 `model_routes.py`、`intake_routes.py`、`console_routes.py`、`run_read_routes.py` 并迁移至 FastAPI `lifespan`；拆分 `coding_worker.py:_implement_once()` 职责，修复 `planner.py` 中 `progress_gated_retry` 开关透传。
+
+## v0.1.0（公开基线及 2026-11 快照）
+
+[历史基线对照：现有 `Daedalus-main` 与此前三份开发包的差异](docs/release-notes-2026-11.md)
 
 ### 公开提交包完整性
 

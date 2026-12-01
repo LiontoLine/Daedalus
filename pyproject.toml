@@ -1,6 +1,6 @@
 [project]
 name = "daedalus"
-version = "0.1.0"
+version = "0.2.0"
 description = "A deterministic control plane that confines uncertain model capability inside a verifiable, recoverable, auditable engineering system."
 readme = "README.md"
 requires-python = ">=3.12"

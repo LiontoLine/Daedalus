@@ -55,6 +55,7 @@ scratch/
 # Private research, personal material, upstream data and local tooling
 /paper/
 /archive/
+/history/
 /external_data/
 /scripts/maintenance/
 

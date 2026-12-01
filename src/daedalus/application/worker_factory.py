@@ -117,12 +117,59 @@ def build_model_worker(
 
         def retrieve(context, query, *, phase, mode="auto"):
             # Retrieval shares both accounting and admission with coding/review.
-            # Hold review headroom while RAG reserves the coder's output allowance.
+            # Hold review headroom in the shared review pool while RAG reserves output allowance.
+            policy = context.node.extra.get("budget_policy") if isinstance(context.node.extra, dict) else None
+            phase_caps = policy.get("phase_caps") if isinstance(policy, dict) else None
+            initial_cap = (
+                int(phase_caps["initial_retrieval"])
+                if phase == "execution" and isinstance(phase_caps, dict)
+                and isinstance(phase_caps.get("initial_retrieval"), int)
+                else None
+            )
+            if initial_cap is not None and initial_cap <= 0:
+                return ""
             guarded = _RetrievalClient(
                 reference_client, getattr(context, "deadline_monotonic", 0),
             )
             try:
-                with worker.budget.reservation(0, headroom=worker.review_headroom_tokens):
+                if initial_cap is not None:
+                    # Enforce Layer-2 initial retrieval bucket without ever loosening step/run caps.
+                    with worker.budget.reservation(
+                        0, headroom=worker.review_headroom_tokens, pool="review",
+                    ):
+                        status = worker.budget.describe()
+                        rem_step = max(
+                            0,
+                            status["max_tokens_per_step"] - status["step_used"] - status["step_reserved"],
+                        )
+                        rem_run = max(
+                            0,
+                            status["max_tokens_per_run"] - status["run_used"] - status["run_reserved"],
+                        )
+                        effective_cap = min(initial_cap, rem_step, rem_run)
+                        if effective_cap <= 0:
+                            return ""
+                        retrieval_budget = TokenBudget(
+                            max_tokens_per_step=effective_cap,
+                            max_tokens_per_run=effective_cap,
+                            on_record=lambda completion: worker.budget.record(completion),
+                        )
+                        try:
+                            return rag.context(
+                                str(repo_path), query, phase=phase, mode=mode,
+                                client=guarded, budget=retrieval_budget,
+                                target_paths=context.node.expected_artifacts,
+                                output_tokens=min(worker.desired_output_tokens(context), effective_cap),
+                            )
+                        except ModelBudgetExceeded:
+                            # Phase retrieval cap reached without any transport/provider fault:
+                            # stop retrieval cleanly so the remaining coding budget can proceed.
+                            if guarded._failure is not None:
+                                raise
+                            return ""
+                with worker.budget.reservation(
+                    0, headroom=worker.review_headroom_tokens, pool="review",
+                ):
                     return rag.context(
                         str(repo_path), query, phase=phase, mode=mode,
                         client=guarded, budget=worker.budget,

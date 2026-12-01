@@ -29,11 +29,9 @@ SERVICE = Path(__file__).resolve().parent.parent / "src" / "daedalus" / "service
 CONSOLE_JS = SERVICE / "static" / "console.js"
 CONSOLE_CSS = SERVICE / "static" / "console.css"
 TEMPLATES = SERVICE / "templates"
-APP = SERVICE / "app.py"
 
 _SELECTOR = re.compile(r'\$\("#([A-Za-z0-9_-]+)"')
 _HTML_ID = re.compile(r'id="([A-Za-z0-9_-]+)"')
-_ROUTE = re.compile(r'@app\.(?:get|post)\("([^"]+)"')
 #: `api(`/api/runs/${x}/plan`)` -> `/api/runs/{}/plan`
 _JS_CALL = re.compile(r"api\(\s*`([^`]+)`")
 _TEMPLATE_INTERPOLATION = re.compile(r"\$\{[^}]*\}")
@@ -52,8 +50,6 @@ def _templates() -> dict[str, str]:
     raw = {path.name: path.read_text() for path in sorted(TEMPLATES.glob("*.html"))}
     def expand(name):
         text = raw[name]
-        if text.strip() == '{% extends "workflow.html" %}':
-            return expand("workflow.html")
         return re.sub(r'{% include "([^"]+)" %}', lambda match: expand(match.group(1)), text)
     return {name: expand(name) for name in raw}
 
@@ -117,10 +113,13 @@ def test_the_console_workspace_and_evidence_views_have_their_panels() -> None:
     returns 200 and goes silently blank.
     """
     templates = _templates()
-    assert {"intake.html", "planning.html", "execution.html", "audit.html"} <= set(templates)
+    assert "workflow.html" in templates
+    for shell in ("intake.html", "planning.html", "execution.html", "audit.html"):
+        assert shell not in templates, f"empty wrapper template {shell} should stay merged into workflow.html"
 
     # 提任务: one task field, clickable repositories, and three states of the same page.
-    intake = templates["intake.html"] + templates["base.html"]
+    workflow = templates["workflow.html"]
+    intake = workflow + templates["base.html"]
     for panel in ("intake-objective", "intake-repos", "intake-repo-path", "intake-start",
                   "intake-step-task", "intake-step-questions", "intake-step-review",
                   "intake-progress", "intake-question", "intake-options", "intake-rejections",
@@ -130,30 +129,27 @@ def test_the_console_workspace_and_evidence_views_have_their_panels() -> None:
                   "model-name", "model-key", "model-timeout", "model-role", "model-ack-wrap",
                   "model-ack", "model-test", "model-save", "model-reset", "model-out",
                   "model-caveat"):
-        assert f'id="{panel}"' in intake, f"intake must render #{panel}"
+        assert f'id="{panel}"' in intake, f"workflow intake must render #{panel}"
 
     # 规划: a summary per spec, expandable to the whole document, plus the registry and the
     # approval record that froze it.
-    planning = templates["planning.html"]
     for panel in ("spec-cards", "spec-approval", "spec-registry"):
-        assert f'id="{panel}"' in planning, f"planning must render #{panel}"
+        assert f'id="{panel}"' in workflow, f"workflow planning must render #{panel}"
 
     # 执行: the left-to-right route, one box per step, plus the detail panel that opens from a
     # box and the decisions a parked step needs.
-    execution = templates["execution.html"]
     for panel in ("workflow-history", "run-stats", "lane", "lane-track", "route-notes",
                   "step-panel", "step-title", "step-actions", "step-body",
                   "escalation-panel", "escalation-body",
                   "graph-fit", "graph-zoom-in", "graph-zoom-out", "focus-step", "graph-inspector",
                   "inspector-tabs", "inspector-scroll", "workspace-activity"):
-        assert f'id="{panel}"' in execution, f"execution must render #{panel}"
+        assert f'id="{panel}"' in workflow, f"workflow execution must render #{panel}"
 
     # 审计: the patch, the score that summarises the evidence, the §27 answer and the log.
-    audit = templates["audit.html"]
     for panel in ("audit-main", "diff", "diff-summary", "diff-step",
                   "diff-mode", "audit", "events", "identity-out", "export-jsonl",
                   "export-csv"):
-        assert f'id="{panel}"' in audit, f"audit must render #{panel}"
+        assert f'id="{panel}"' in workflow, f"workflow audit must render #{panel}"
 
 
 def test_navigation_keeps_the_current_task_context() -> None:
@@ -163,8 +159,6 @@ def test_navigation_keeps_the_current_task_context() -> None:
         assert f'href="#flow-{stage}"' in workflow
         assert f'id="flow-{stage}"' in workflow
     assert 'href="/runs"' in templates["base.html"]
-    for name in ("intake", "planning", "execution", "audit"):
-        assert templates[name + ".html"] == workflow
 
 
 def test_the_run_list_presents_the_modules() -> None:
@@ -223,13 +217,14 @@ def test_the_gate_check_styles_the_console_relies_on_exist() -> None:
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="no JavaScript engine available")
 def test_the_console_script_parses() -> None:
-    """A syntax error in the console bundle breaks every page at once."""
-    result = subprocess.run(
-        ["node", "--check", str(CONSOLE_JS)],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, f"console.js failed to parse:\n{result.stderr}"
+    """A syntax error in any console bundle breaks pages at once."""
+    for script in sorted((SERVICE / "static").glob("*.js")):
+        result = subprocess.run(
+            ["node", "--check", str(script)],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, f"{script.name} failed to parse:\n{result.stderr}"
 
 
 RENDER_CHECK = Path(__file__).resolve().parent.parent / "scripts" / "console_render_check.js"
@@ -709,13 +704,405 @@ def test_vendored_assets_match_their_recorded_digests() -> None:
 def test_the_console_loads_its_assets_from_this_server() -> None:
     """No CDN at runtime: a console that needs the internet to render is not a console for a
     machine that is deliberately offline."""
-    base = _templates()["base.html"]
-    for reference in re.findall(r'(?:src|href)="(https?://[^"]+)"', base):
-        raise AssertionError(f"base.html loads a remote asset: {reference}")
-    audit = _templates()["audit.html"]
-    for reference in re.findall(r'(?:src|href)="(https?://[^"]+)"', audit):
-        raise AssertionError(f"audit.html loads a remote asset: {reference}")
+    templates = _templates()
+    for name, html in templates.items():
+        for reference in re.findall(r'(?:src|href)="(https?://[^"]+)"', html):
+            raise AssertionError(f"{name} loads a remote asset: {reference}")
+    base = templates["base.html"]
+    workflow = templates["workflow.html"]
     # The vendored diff renderer and the typeface must actually be wired in.
-    assert "/static/vendor/diff2html.min.js" in base or "/static/vendor/diff2html.min.js" in audit
-    assert "/static/vendor/diff2html.min.css" in base or "/static/vendor/diff2html.min.css" in audit
+    assert "/static/vendor/diff2html.min.js" in base or "/static/vendor/diff2html.min.js" in workflow
+    assert "/static/vendor/diff2html.min.css" in base or "/static/vendor/diff2html.min.css" in workflow
     assert "inter-latin.woff2" in CONSOLE_CSS.read_text()
+
+
+def test_workflow_deep_links_render_workflow_with_page_and_run_context(tmp_path: Path) -> None:
+    """Removing empty shell templates must preserve every URL, stage and deep link."""
+    from fastapi.testclient import TestClient
+
+    from daedalus.config import Settings, WorkspaceSettings
+    from daedalus.domain.ids import utc_now
+    from daedalus.service.app import create_app
+
+    app = create_app(Settings(workspace=WorkspaceSettings(root=str(tmp_path / "deep-links"))))
+    with TestClient(app) as client:
+        store = app.state.daedalus.store
+        run_id = "run-deeplink-check"
+        now = utc_now()
+        store.project_run(
+            {
+                "run_id": run_id,
+                "execution_id": "exec-deeplink-check",
+                "goal_id": "G-DEEP",
+                "spec_digest": "a" * 64,
+                "status": "COMPLETED",
+                "base_commit": "b" * 40,
+                "worktree_path": str(tmp_path),
+                "branch": "daedalus/run-deeplink-check",
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
+        for path, stage, expected_run in (
+            ("/", "task", ""),
+            ("/planning", "plan", ""),
+            (f"/planning?run={run_id}", "plan", run_id),
+            (f"/planning/{run_id}", "plan", run_id),
+            ("/execution", "execute", ""),
+            (f"/execution?run={run_id}", "execute", run_id),
+            (f"/execution/{run_id}", "execute", run_id),
+            ("/audit", "audit", ""),
+            (f"/audit?run={run_id}", "audit", run_id),
+            (f"/audit/{run_id}", "audit", run_id),
+        ):
+            response = client.get(path)
+            assert response.status_code == 200, path
+            assert 'data-page="workflow"' in response.text, path
+            assert f'data-initial-stage="{stage}"' in response.text, path
+            if expected_run:
+                assert f'data-run-id="{expected_run}"' in response.text, path
+            else:
+                assert "data-run-id=" not in response.text, path
+        redirect = client.get(f"/runs/{run_id}", follow_redirects=False)
+        assert redirect.status_code == 307
+        assert redirect.headers["location"] == f"/execution/{run_id}"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="no JavaScript engine available")
+def test_approval_submission_is_unified_across_execution_and_escalations() -> None:
+    """Both execution-detail and /escalations must submit signature and resume identically."""
+    script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const calls = [];
+const sandbox = {
+  console, URL, encodeURIComponent,
+  setTimeout: () => 0, clearTimeout: () => {},
+  window: { location: { href: 'http://localhost/', pathname: '/escalations', hash: '' }, addEventListener: () => {} },
+  document: {
+    addEventListener: () => {},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getElementById: () => null,
+    body: { dataset: { page: 'escalations' } },
+  },
+  fetch: async (path, options = {}) => {
+    calls.push({ path: String(path), method: options.method || 'GET', body: options.body ? JSON.parse(options.body) : null });
+    if (String(path).endsWith('/approve')) {
+      const payload = JSON.parse(options.body);
+      if (payload.approved_by === 'fail-user') {
+        return { ok: false, status: 403, text: async () => JSON.stringify({ detail: 'signature required' }) };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ decision: payload.decision }) };
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+  },
+};
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(source, sandbox, { filename: process.argv[1] });
+
+// Verify both renderers include the signature input field and use the unified helper.
+assert(source.includes('async function submitApprovalDecision('), 'unified helper must exist');
+assert(!source.includes('async function decideEscalation('), 'duplicate decideEscalation should be removed');
+const escalationsFn = sandbox.initEscalations.toString();
+assert(escalationsFn.includes('class="signature"'), '/escalations must render a signature input');
+assert(escalationsFn.includes('wireEscalationActions('), '/escalations must wire via shared helper');
+const renderFn = sandbox.renderEscalations.toString();
+assert(renderFn.includes('class="signature"'), 'execution escalations must render a signature input');
+assert(renderFn.includes('wireEscalationActions('), 'execution escalations must wire via shared helper');
+
+(async () => {
+  const out = { textContent: '' };
+  // 1. Unsigned submission (workspace without required signature)
+  const okUnsigned = await sandbox.submitApprovalDecision('run-1', 'step-1', 'proceed', {
+    by: 'alice', note: 'looks good', signature: '', out,
+  });
+  assert.strictEqual(okUnsigned, true);
+  assert.deepStrictEqual(calls.slice(0, 2), [
+    { path: '/api/runs/run-1/approve', method: 'POST', body: { step: 'step-1', decision: 'proceed', approved_by: 'alice', note: 'looks good', signature: '' } },
+    { path: '/api/runs/run-1/resume', method: 'POST', body: null },
+  ]);
+  assert(out.textContent.includes('run 已恢复'));
+
+  // 2. Signed submission (workspace requiring owner signature)
+  calls.length = 0;
+  const okSigned = await sandbox.submitApprovalDecision('run-2', 'step-2', 'retry', {
+    by: 'bob', note: 'signed retry', signature: 'hmac-sha256:deadbeef', out,
+  });
+  assert.strictEqual(okSigned, true);
+  assert.deepStrictEqual(calls.slice(0, 2), [
+    { path: '/api/runs/run-2/approve', method: 'POST', body: { step: 'step-2', decision: 'retry', approved_by: 'bob', note: 'signed retry', signature: 'hmac-sha256:deadbeef' } },
+    { path: '/api/runs/run-2/resume', method: 'POST', body: null },
+  ]);
+
+  // 3. Missing approver name blocks dispatch completely
+  calls.length = 0;
+  const okAnon = await sandbox.submitApprovalDecision('run-3', 'step-3', 'reject', {
+    by: '', note: '', signature: '', out,
+  });
+  assert.strictEqual(okAnon, false);
+  assert.strictEqual(calls.length, 0);
+  assert(out.textContent.includes('审批必须写明是谁做的决定'));
+
+  // 4. Approve rejection (e.g. missing signature when required) stops before /resume
+  calls.length = 0;
+  const okFail = await sandbox.submitApprovalDecision('run-4', 'step-4', 'proceed', {
+    by: 'fail-user', note: '', signature: '', out,
+  });
+  assert.strictEqual(okFail, false);
+  assert.strictEqual(calls.length, 1);
+  assert(out.textContent.includes('signature required'));
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+    result = subprocess.run(
+        ["node", "-e", script, str(CONSOLE_JS)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, f"unified approval check failed:\n{result.stderr}\n{result.stdout}"
+
+
+def test_approve_endpoint_enforces_signature_when_required_and_allows_unsigned_when_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Backend HTTP contract: unsigned works when not enrolled; signed required when enrolled."""
+    from fastapi.testclient import TestClient
+
+    from daedalus.application.coding_worker import FileOp, ScriptedWorker
+    from daedalus.application.gatekeeper.tier2 import Tier2Gate
+    from daedalus.application.identity import OwnerRegistry, Role
+    from daedalus.application.orchestrator import RunOrchestrator
+    from daedalus.application.planner import DeterministicPlanner, PlanRequest
+    from daedalus.application.scheduler import Quota
+    from daedalus.config import Settings, WorkspaceSettings
+    from daedalus.domain.fsm import RunState
+    from daedalus.domain.spec import NetworkPolicy, RiskLevel
+    from daedalus.infrastructure.git_sandbox import init_repo, initial_commit
+    from daedalus.service.app import create_app
+    from tests.conftest import CORRECT_IMPLEMENTATION, DEMO_PROJECT, TARGET, TEST_COMMAND
+
+    class EscalatingReviewer:
+        def complete(self, prompt: str, *, subject_digest: str) -> str:
+            return json.dumps(
+                {
+                    "decision": "APPROVE",
+                    "subject_digest": subject_digest,
+                    "reasons": ["needs explicit owner authorization"],
+                    "violations": [],
+                    "confidence": 0.9,
+                }
+            )
+
+    def setup_parked_run(root: Path, *, enforce_owner: bool):
+        repo = init_repo(root / "repo")
+        ignore = shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache", ".DS_Store")
+        shutil.copytree(DEMO_PROJECT / "src", repo / "src", ignore=ignore)
+        shutil.copytree(DEMO_PROJECT / "tests", repo / "tests", ignore=ignore)
+        shutil.copy2(DEMO_PROJECT / "pyproject.toml", repo / "pyproject.toml")
+        initial_commit(repo, "init")
+        app = create_app(Settings(workspace=WorkspaceSettings(root=str(root / "ws"))))
+        state = app.state.daedalus
+        registry = None
+        if enforce_owner:
+            monkeypatch.setenv("DAEDALUS_ALICE_TEST_KEY", "test-owner-secret-value-0123456789")
+            registry = OwnerRegistry(store=state.store)
+            registry.enroll("alice", role=Role.OWNER, secret_env="DAEDALUS_ALICE_TEST_KEY")
+        bundle = DeterministicPlanner().plan(
+            PlanRequest(
+                request_id="req-sig",
+                goal_id="G-SIG",
+                objective="test approval signature",
+                target_paths=(TARGET,),
+                test_command=TEST_COMMAND,
+                risk_level=RiskLevel.CRITICAL,
+                network_policy=NetworkPolicy.DENY,
+            )
+        )
+        orchestrator = RunOrchestrator(
+            store=state.store,
+            repo_path=repo,
+            run_root=state.settings.workspace.worktrees_path,
+            bundle=bundle,
+            worker=ScriptedWorker(
+                ops=(FileOp(op="write", path=TARGET, content=CORRECT_IMPLEMENTATION),),
+                worker_id="w",
+            ),
+            tier2=Tier2Gate(reviewer=EscalatingReviewer()),
+            quota=Quota(max_parallel_steps=1),
+            park_on_escalation=True,
+            identity=registry,
+        )
+        orchestrator.register_spec()
+        if enforce_owner and registry is not None:
+            orchestrator.approve_spec(
+                approved_by="alice",
+                signature=registry.sign("alice", bundle.digest()),
+            )
+        else:
+            orchestrator.approve_spec(approved_by="alice")
+        parked = orchestrator.run()
+        assert parked.status == RunState.AWAITING_APPROVAL.value
+        return app, parked.run_id, registry
+
+    # Case 1: Unsigned workspace (no owner enrolled) accepts empty signature and resumes.
+    app_unsigned, run_id, _ = setup_parked_run(tmp_path / "unsigned", enforce_owner=False)
+    with TestClient(app_unsigned) as client:
+        item = client.get("/api/escalations").json()["escalations"][0]
+        res = client.post(
+            f"/api/runs/{run_id}/approve",
+            json={
+                "step": item["step_id"],
+                "decision": "proceed",
+                "approved_by": "alice",
+                "note": "unsigned ok",
+                "signature": "",
+            },
+        )
+        assert res.status_code == 200, res.text
+        assert res.json()["decision"] == "proceed"
+        assert res.json()["verified"] is False
+        resumed = client.post(f"/api/runs/{run_id}/resume")
+        assert resumed.status_code == 202, resumed.text
+
+    # Case 2: Enrolled owner workspace rejects unsigned approval and accepts valid signature + resumes.
+    app_signed, run_id, registry = setup_parked_run(tmp_path / "signed", enforce_owner=True)
+    assert registry is not None
+    with TestClient(app_signed) as client:
+        item = client.get("/api/escalations").json()["escalations"][0]
+        denied = client.post(
+            f"/api/runs/{run_id}/approve",
+            json={
+                "step": item["step_id"],
+                "decision": "proceed",
+                "approved_by": "alice",
+                "note": "missing sig",
+                "signature": "",
+            },
+        )
+        assert denied.status_code == 409, denied.text
+        assert denied.json()["error"]["code"] == "signature_required"
+        sig = registry.sign_step(
+            "alice",
+            run_id,
+            item["step_id"],
+            "proceed",
+            item["artifact_digest"],
+            int(item["attempt"]),
+        )
+        allowed = client.post(
+            f"/api/runs/{run_id}/approve",
+            json={
+                "step": item["step_id"],
+                "decision": "proceed",
+                "approved_by": "alice",
+                "note": "signed ok",
+                "signature": sig,
+            },
+        )
+        assert allowed.status_code == 200, allowed.text
+        assert allowed.json()["decision"] == "proceed"
+        assert allowed.json()["verified"] is True
+        resumed = client.post(f"/api/runs/{run_id}/resume")
+        assert resumed.status_code == 202, resumed.text
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="no JavaScript engine available")
+def test_evaluation_panels_lazy_load_only_when_opened_or_hashed() -> None:
+    """Ordinary chat workbench loads must send zero experiment or review-evaluation requests."""
+    engineering_js = SERVICE / "static" / "engineering.js"
+    review_js = SERVICE / "static" / "review-evaluation.js"
+    script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+function makeNode(id) {
+  const listeners = {};
+  return {
+    id, open: false, hidden: false, disabled: false, value: '', innerHTML: '', textContent: '',
+    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+    dispatch(type) { for (const fn of (listeners[type] || [])) fn(); },
+    scrollIntoView() {},
+    querySelectorAll() { return []; },
+  };
+}
+
+async function runPanel(scriptPath, rootId, hashTarget, responses) {
+  const source = fs.readFileSync(scriptPath, 'utf8');
+  const runCase = async (initialHash) => {
+    const nodes = new Map();
+    const getNode = (id) => { if (!nodes.has(id)) nodes.set(id, makeNode(id)); return nodes.get(id); };
+    const docHandlers = {};
+    const winHandlers = {};
+    const requests = [];
+    const windowObj = {
+      location: { hash: initialHash },
+      addEventListener(type, fn) { (winHandlers[type] ||= []).push(fn); },
+      confirm: () => true,
+    };
+    const sandbox = {
+      console, encodeURIComponent, setTimeout: () => 1, clearTimeout: () => {},
+      localStorage: { getItem: () => null, setItem: () => {} },
+      window: windowObj,
+      document: {
+        addEventListener(type, fn) { (docHandlers[type] ||= []).push(fn); },
+        getElementById: getNode,
+      },
+      fetch: async (url) => {
+        requests.push(String(url));
+        const body = responses(String(url));
+        return { ok: true, status: 200, json: async () => body };
+      },
+    };
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(source, sandbox, { filename: scriptPath });
+    for (const fn of (docHandlers['DOMContentLoaded'] || [])) await fn();
+    await new Promise((r) => setTimeout(r, 0));
+    return { root: getNode(rootId), requests };
+  };
+
+  // 1. Ordinary chat page load: panel collapsed, no hash -> ZERO requests.
+  const ordinary = await runCase('');
+  assert.strictEqual(ordinary.requests.length, 0, `${scriptPath} fired eager requests on ordinary load: ${ordinary.requests}`);
+
+  // 2. Expanding <details> triggers lazy load on demand.
+  ordinary.root.open = true;
+  ordinary.root.dispatch('toggle');
+  await new Promise((r) => setTimeout(r, 0));
+  assert(ordinary.requests.length >= 1, `${scriptPath} must fetch once opened`);
+  const afterOpen = ordinary.requests.length;
+
+  // 3. Collapsing and re-opening an idle loaded panel does not re-fetch catalog needlessly.
+  ordinary.root.open = false;
+  ordinary.root.dispatch('toggle');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.strictEqual(ordinary.requests.length, afterOpen);
+
+  // 4. Direct URL hash opens panel and loads immediately.
+  const hashed = await runCase(hashTarget);
+  assert.strictEqual(hashed.root.open, true, `${scriptPath} must open for ${hashTarget}`);
+  assert(hashed.requests.length >= 1, `${scriptPath} must load for ${hashTarget}`);
+}
+
+(async () => {
+  await runPanel(process.argv[1], 'engineering-eval', '#engineering-eval', (url) => {
+    if (url === '/api/engineering-evaluations') return { cases: [{ key: 'api_pagination', category: 'api' }], jobs: [] };
+    return { job_id: 'j1', status: 'COMPLETE' };
+  });
+  await runPanel(process.argv[2], 'review-evaluation-panel', '#review-evaluation-panel', (url) => {
+    if (url === '/api/review-evaluations') return { jobs: [] };
+    return { job_id: 'r1', status: 'COMPLETE' };
+  });
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+    result = subprocess.run(
+        ["node", "-e", script, str(engineering_js), str(review_js)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, f"lazy-load check failed:\n{result.stderr}\n{result.stdout}"

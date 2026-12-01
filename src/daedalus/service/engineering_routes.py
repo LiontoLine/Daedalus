@@ -16,8 +16,9 @@ from daedalus.application.benchmark import MeteredClient, run_comparison
 from daedalus.application.engineering_cases import ENGINEERING_CASES
 from daedalus.application.service_lifecycle import stop_requested
 from daedalus.domain.ids import new_id, utc_now
-from daedalus.errors import DaedalusError, ModelError
+from daedalus.errors import ModelError
 from daedalus.infrastructure.knowledge import atomic_json
+from daedalus.service.job_dispatch import submit_job_receipt
 
 CaseName = Literal[
     "api_pagination",
@@ -123,8 +124,6 @@ def engineering_router(state):
             "arms": ["model", "single", "daedalus"],
             "effective_inference_profile": getattr(client, "inference_profile", "configured"),
         }
-        atomic_json(target / "job.json", row)
-        response = dict(row)
         cancel_path = target / "cancel-request.json"
 
         def should_stop():
@@ -202,13 +201,7 @@ def engineering_router(state):
                 atomic_json(target / "job.json", row)
             return SimpleNamespace(status=row["status"])
 
-        try:
-            state.dispatcher.submit(job_id, str(target), execute)
-        except DaedalusError:
-            row.update(status="ADMISSION_FAILED", finished_at=utc_now())
-            atomic_json(target / "job.json", row)
-            raise
-        return response
+        return submit_job_receipt(state.dispatcher, job_id, target, row, execute)
 
     @router.get("/api/engineering-evaluations/{job_id}")
     def view(job_id: str):

@@ -14,9 +14,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from daedalus.application.service_lifecycle import atomic_json
 from daedalus.domain.ids import new_id, utc_now
 from daedalus.errors import DaedalusError
+from daedalus.infrastructure.knowledge import atomic_json
 
 
 def _process_read(arguments):

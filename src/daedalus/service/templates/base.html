@@ -8,13 +8,27 @@
      deliberately offline, and `pip install` remains the only install step. The vendored files
      are pinned by digest in static/vendor/MANIFEST.json. #}
   <link rel="stylesheet" href="/static/vendor/diff2html.min.css" />
-  <link rel="stylesheet" href="/static/console.css?v=chat-workspace-2" />
+  <link rel="stylesheet" href="/static/console.css?v=chat-workspace-4" />
   <link rel="stylesheet" href="/static/engineering.css?v=20261027-3" />
 </head>
 <body data-page="{{ 'workflow' if page in ['intake', 'planning', 'execution', 'audit', 'workflow'] else page }}" data-initial-stage="{{ {'planning': 'plan', 'execution': 'execute', 'audit': 'audit'}.get(page, 'task') }}"{% if run_id %} data-run-id="{{ run_id }}"{% endif %}>
   <header class="topbar">
     <div class="brand">
-      <span class="mark" aria-hidden="true">D</span>
+      <span class="mark" aria-hidden="true">
+        <svg class="brand-glyph" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="daedalus-mark-grad" x1="4" y1="4" x2="28" y2="28" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#8cb0ff" />
+              <stop offset="55%" stop-color="#6ee7c8" />
+              <stop offset="100%" stop-color="#f0bb58" />
+            </linearGradient>
+          </defs>
+          <path d="M10.5 3.5H21.5L28.5 10.5V21.5L21.5 28.5H10.5L3.5 21.5V10.5L10.5 3.5Z" stroke="url(#daedalus-mark-grad)" stroke-width="1.6" stroke-linejoin="round"/>
+          <path d="M9.5 12L16 8.5L22.5 12V20L16 23.5L9.5 20V12Z" stroke="#9ec0ff" stroke-opacity="0.7" stroke-width="1.25" stroke-linejoin="round"/>
+          <path d="M16 8.5V15.5M16 15.5L22.5 12M16 15.5L9.5 12" stroke="#6ee7c8" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="16" cy="15.5" r="2.2" fill="#f0bb58"/>
+        </svg>
+      </span>
       <div class="brand-text">
         <strong>Daedalus</strong>
         <span class="muted">项目交付工作台</span>
@@ -47,7 +61,7 @@
   </footer>
 
   <script src="/static/vendor/diff2html.min.js"></script>
-  <script src="/static/console.js?v=chat-workspace-2"></script>
+  <script src="/static/console.js?v=chat-workspace-4"></script>
   <script src="/static/engineering.js?v=20261027-4"></script>
   {% block scripts %}{% endblock %}
 </body>

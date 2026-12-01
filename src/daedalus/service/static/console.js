@@ -248,6 +248,53 @@ function timeAgo(iso) {
   return `${Math.round(hours / 24)}d`;
 }
 
+async function submitApprovalDecision(runId, stepId, decision, { by, note = "", signature = "", out }) {
+  // An approval is evidence about who decided, so an unnamed decision is not recorded at all
+  // rather than recorded as "anonymous".
+  if (!by) {
+    out.textContent = "审批必须写明是谁做的决定";
+    return false;
+  }
+  try {
+    const result = await api(`/api/runs/${encodeURIComponent(runId)}/approve`, {
+      method: "POST",
+      body: JSON.stringify({ step: stepId, decision, approved_by: by, note, signature }),
+    });
+    const recorded = result?.decision || decision;
+    out.textContent = `已记录 ${recorded}；正在恢复 run`;
+    await api(`/api/runs/${encodeURIComponent(runId)}/resume`, { method: "POST" });
+    out.textContent = `已记录 ${recorded}，run 已恢复`;
+    return true;
+  } catch (error) {
+    out.textContent = error.message;
+    return false;
+  }
+}
+
+function wireEscalationActions(container, resolveRunId) {
+  $$(".escalation", container).forEach((node) => {
+    const stepId = node.dataset.step;
+    const runId = resolveRunId(node);
+    const fire = (decision) => {
+      const byField = $(".by", node);
+      const noteField = $(".note", node);
+      const signatureField = $(".signature", node);
+      return submitApprovalDecision(runId, stepId, decision, {
+        by: byField ? byField.value.trim() : "",
+        note: noteField ? noteField.value.trim() : "",
+        signature: signatureField ? signatureField.value.trim() : "",
+        out: $(".result", node),
+      });
+    };
+    const proceed = $(".proceed", node);
+    if (proceed) proceed.addEventListener("click", () => void fire("proceed"));
+    const retry = $(".retry", node);
+    if (retry) retry.addEventListener("click", () => void fire("retry"));
+    const reject = $(".reject", node);
+    if (reject) reject.addEventListener("click", () => void fire("reject"));
+  });
+}
+
 function renderEscalations(steps, run) {
   const panel = $("#escalation-panel");
   const body = $("#escalation-body");
@@ -289,51 +336,10 @@ function renderEscalations(steps, run) {
     </div>`;
   }).join("");
 
-  $$(".escalation", body).forEach((node) => {
-    const stepId = node.dataset.step;
-    const decide = async (decision) => {
-      const by = $(".by", node).value.trim();
-      const note = $(".note", node).value.trim();
-      const signatureField = $(".signature", node);
-      const signature = signatureField ? signatureField.value.trim() : "";
-      const out = $(".result", node);
-      // An approval is evidence about who decided, so an unnamed decision is not recorded at all
-      // rather than recorded as "anonymous".
-      if (!by) { out.textContent = "审批必须写明是谁做的决定"; return; }
-      try {
-        const result = await api(`/api/runs/${encodeURIComponent(run.run_id)}/approve`, {
-          method: "POST",
-          body: JSON.stringify({ step: stepId, decision, approved_by: by, note, signature }),
-        });
-        out.textContent = `已记录 ${result.decision}；正在恢复 run`;
-        await api(`/api/runs/${encodeURIComponent(run.run_id)}/resume`, { method: "POST" });
-        out.textContent = `已记录 ${result.decision}，run 已恢复`;
-      } catch (error) {
-        out.textContent = error.message;
-      }
-    };
-    const proceed = $(".proceed", node);
-    if (proceed) proceed.addEventListener("click", () => decide("proceed"));
-    $(".retry", node).addEventListener("click", () => decide("retry"));
-    $(".reject", node).addEventListener("click", () => decide("reject"));
-  });
+  wireEscalationActions(body, () => run.run_id);
 }
 
 /* ------------------------------------------------------------ escalations */
-
-async function decideEscalation(runId, stepId, decision, by, note, out) {
-  if (!by) { out.textContent = "审批必须写明是谁做的决定"; return; }
-  try {
-    await api(`/api/runs/${encodeURIComponent(runId)}/approve`, {
-      method: "POST",
-      body: JSON.stringify({ step: stepId, decision, approved_by: by, note }),
-    });
-    await api(`/api/runs/${encodeURIComponent(runId)}/resume`, { method: "POST" });
-    out.textContent = `已记录 ${decision}，run 已恢复`;
-  } catch (error) {
-    out.textContent = error.message;
-  }
-}
 
 function initEscalations() {
   startPolling(async () => {
@@ -357,8 +363,9 @@ function initEscalations() {
         </div>
         <div class="why">${escapeHtml(item.last_failure || "")}</div>
         <div class="actions">
-          <input class="by" placeholder="姓名（会写进审计）" />
-          <input class="note" placeholder="备注（可选）" />
+          <input class="by" placeholder="姓名（会写进审计）" aria-label="谁做的决定" />
+          <input class="note" placeholder="备注（可选）" aria-label="决定备注" />
+          <input class="signature" placeholder="审批签名（工作区要求时填写）" aria-label="审批签名" />
           ${item.artifact_digest ? `<button class="proceed">接受并提交</button>` : ""}
           <button class="retry ghost">重试（+1 次尝试）</button>
           <button class="reject danger ghost">打回</button>
@@ -366,17 +373,7 @@ function initEscalations() {
         <div class="result muted"></div>
       </div>`).join("");
 
-    $$(".escalation", container).forEach((node) => {
-      const runId = node.dataset.run;
-      const stepId = node.dataset.step;
-      const out = $(".result", node);
-      const fire = (decision) =>
-        decideEscalation(runId, stepId, decision, $(".by", node).value.trim(), $(".note", node).value.trim(), out);
-      const proceed = $(".proceed", node);
-      if (proceed) proceed.addEventListener("click", () => fire("proceed"));
-      $(".retry", node).addEventListener("click", () => fire("retry"));
-      $(".reject", node).addEventListener("click", () => fire("reject"));
-    });
+    wireEscalationActions(container, (node) => node.dataset.run);
     await refreshBadge();
   });
 }
@@ -2601,10 +2598,25 @@ function initIntake() {
   });
   const objective = $("#intake-objective");
   if (objective) {
+    const resizeObjective = () => {
+      if (!objective.style) return;
+      objective.style.height = "auto";
+      if (objective.scrollHeight) {
+        objective.style.height = Math.min(260, Math.max(88, objective.scrollHeight)) + "px";
+      }
+    };
+    objective.addEventListener("input", resizeObjective);
     objective.addEventListener("keydown", (event) => {
       if (!event.isComposing && !event.shiftKey && event.key === "Enter") {
         event.preventDefault(); composer?.requestSubmit();
       }
+    });
+    $$(".chat-starter").forEach((button) => {
+      button.addEventListener("click", () => {
+        objective.value = button.dataset.starter || "";
+        resizeObjective();
+        objective.focus();
+      });
     });
   }
   const back = $("#intake-back");
@@ -2978,6 +2990,8 @@ function focusWorkflowStage(stage, scroll = false) {
   }
 }
 
+const DAEDALUS_AVATAR_SVG = '<span class="chat-avatar" aria-hidden="true"><svg viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M9.5 3.5H18.5L24.5 9.5V18.5L18.5 24.5H9.5L3.5 18.5V9.5L9.5 3.5Z" stroke="#8cb0ff" stroke-width="1.5" stroke-linejoin="round"/><path d="M14 7.5L19.5 14L14 20.5L8.5 14L14 7.5Z" stroke="#69d9bc" stroke-width="1.4" stroke-linejoin="round"/><circle cx="14" cy="14" r="2" fill="#f0bb58"/></svg></span>';
+
 function renderWorkflowThread() {
   const host = $("#workflow-thread");
   if (!host) return;
@@ -2985,12 +2999,85 @@ function renderWorkflowThread() {
   const draft = selected && INTAKE.session?.run_id !== MODULE_RUN.id ? null : INTAKE.session;
   const message = selected ? (draft?.objective || WORKFLOW.plan?.objective || WORKFLOW.run?.objective) : INTAKE.objective;
   host.hidden = WORKFLOW.view !== "task" || !message;
+  const starters = $("#chat-starters");
+  if (starters) starters.hidden = selected || Boolean(message) || WORKFLOW.draftStage !== "task";
   if (host.hidden) return;
   const turns = (draft?.answers || []).map((answer) => {
     const question = draft.questions?.find((row) => row.id === answer.question_id);
-    return `<div class="chat-turn"><span class="chat-author">Daedalus</span><p>${escapeHtml(question?.question || answer.field)}</p></div><div class="chat-turn chat-own"><span class="chat-author">你</span><p>${escapeHtml(answer.label)}</p></div>`;
+    return `<div class="chat-turn chat-ai">${DAEDALUS_AVATAR_SVG}<div class="chat-bubble"><span class="chat-author">Daedalus</span><p>${escapeHtml(question?.question || answer.field)}</p></div></div><div class="chat-turn chat-own"><div class="chat-bubble"><span class="chat-author sr-only">你</span><p>${escapeHtml(answer.label)}</p></div></div>`;
   }).join("");
-  stableHtml(host, `<div class="chat-turn chat-own"><span class="chat-author">你</span><p>${escapeHtml(message)}</p></div>${turns}${!selected && INTAKE.pending ? `<p class="chat-pending muted" role="status">${escapeHtml(INTAKE.pending)}</p>` : ""}`);
+  const pendingHtml = !selected && INTAKE.pending
+    ? `<div class="chat-turn chat-ai chat-thinking">${DAEDALUS_AVATAR_SVG}<div class="chat-bubble"><span class="chat-author">Daedalus</span><p class="chat-pending muted" role="status"><span class="thinking-dots" aria-hidden="true"><i></i><i></i><i></i></span>${escapeHtml(INTAKE.pending)}</p></div></div>`
+    : "";
+  stableHtml(host, `<div class="chat-turn chat-own"><div class="chat-bubble"><span class="chat-author sr-only">你</span><p>${escapeHtml(message)}</p></div></div>${turns}${pendingHtml}`);
+}
+
+function resubmitWorkflowRun(runId) {
+  if (INTAKE.pending) return;
+  const runMeta = WORKFLOW.runs.find((row) => row.run_id === runId) || WORKFLOW.run || {};
+  const objective = (WORKFLOW.plan?.objective || runMeta.objective || "").trim();
+  const repoPath = (currentRunDetail?.repo_path || runMeta.repo_path || "").trim();
+  INTAKE.session = null; INTAKE.specs = []; INTAKE.objective = "";
+  if (repoPath) {
+    INTAKE.repo = repoPath;
+    renderIntakeRepos();
+    const field = $("#intake-repo-path");
+    if (field) {
+      field.value = repoPath;
+      field.classList.add("hidden");
+    }
+  }
+  showError("#intake-error", null);
+  showIntakeStep("task");
+  void openWorkflowRun("", "task").then(() => {
+    const input = $("#intake-objective");
+    if (input) {
+      input.value = objective;
+      if (input.style) {
+        input.style.height = "auto";
+        if (input.scrollHeight) input.style.height = Math.min(260, Math.max(88, input.scrollHeight)) + "px";
+      }
+      input.focus();
+    }
+  });
+}
+
+async function openRunOutputFolder(runId, feedbackHost) {
+  if (!runId) return;
+  const setMsg = (text, bad = false) => {
+    if (!feedbackHost) return;
+    feedbackHost.hidden = false;
+    feedbackHost.className = bad ? "task-action-feedback bad" : "task-action-feedback";
+    feedbackHost.textContent = text;
+  };
+  setMsg("正在打开产出所在文件夹…");
+  try {
+    const result = await api(`/api/runs/${encodeURIComponent(runId)}/open-output`, { method: "POST" });
+    setMsg(`已打开：${result.file || result.folder}`);
+  } catch (error) {
+    setMsg(error.message || "无法打开产出目录", true);
+  }
+}
+
+async function deleteWorkflowRun(runId) {
+  if (!runId || INTAKE.pending) return;
+  if (typeof window.confirm === "function" && !window.confirm("确定从对话列表删除这条任务记录吗？（底层审计日志会继续保留）")) {
+    return;
+  }
+  try {
+    await api(`/api/runs/${encodeURIComponent(runId)}`, { method: "DELETE" });
+    WORKFLOW.runs = WORKFLOW.runs.filter((row) => row.run_id !== runId);
+    renderWorkflowHistory();
+    if (MODULE_RUN.id === runId) {
+      INTAKE.session = null; INTAKE.specs = []; INTAKE.objective = "";
+      const input = $("#intake-objective"); if (input) input.value = "";
+      showError("#intake-error", null);
+      showIntakeStep("task");
+      await openWorkflowRun("", "task");
+    }
+  } catch (error) {
+    showError("#workflow-error", error);
+  }
 }
 
 function renderWorkflowSubmitted() {
@@ -3001,12 +3088,16 @@ function renderWorkflowSubmitted() {
   const heading = $("#workflow-title"); if (heading) heading.textContent = ellipsis(title, 110);
   document.title = title + " · Daedalus";
   const subtitle = $("#workflow-subtitle"); if (subtitle) subtitle.textContent = "在对话、规划、执行与审计间切换，按需查看证据。";
-  const steps = WORKFLOW.runs.find((row) => row.run_id === MODULE_RUN.id)?.steps || {};
+  const runMeta = WORKFLOW.runs.find((row) => row.run_id === MODULE_RUN.id) || {};
+  const steps = runMeta.steps || {};
   const total = Object.values(steps).reduce((count, value) => count + value, 0);
   const progress = workflowProgress(WORKFLOW.run || {}, WORKFLOW.goal || {}, WORKFLOW.validation || {}, "", WORKFLOW.delivery);
+  const outputLoc = currentRunDetail?.output_location || {};
+  const outputFolder = outputLoc.folder || currentRunDetail?.repo_path || runMeta.repo_path || "";
   const host = $("#workflow-submitted");
   const wasOpen = host?.querySelector("details")?.open;
-  const changed = stableHtml(host, `<section class="panel task-overview"><header class="panel-head"><div><span class="eyebrow">任务摘要</span><h2>${escapeHtml(runStateLabel(WORKFLOW.run?.status || "PENDING"))}</h2></div><a class="button ghost small" href="#flow-${progress.current}">${escapeHtml(progress.action.replace(/ ↓$/, " →"))}</a></header><div class="summary-strip">${summaryTiles([["步骤已提交", `${steps.COMMITTED || 0} / ${total}`], ["风险", plan.risk_level || "—"], ["交付", deliveryLabel(WORKFLOW.delivery)]])}</div><details class="secondary-details"><summary>原始验收与任务标识</summary><p><code>${escapeHtml(MODULE_RUN.id)}</code></p>${renderDocument(goal.acceptance_criteria || [])}</details></section>`);
+  const runIdAttr = escapeHtml(MODULE_RUN.id);
+  const changed = stableHtml(host, `<section class="panel task-overview"><header class="panel-head"><div><span class="eyebrow">任务摘要</span><h2>${escapeHtml(runStateLabel(WORKFLOW.run?.status || "PENDING"))}</h2></div><div class="task-overview-actions"><button type="button" class="primary small" data-resubmit-run="${runIdAttr}">↻ 重新提交任务</button><button type="button" class="ghost small" data-open-output="${runIdAttr}"${outputFolder ? "" : " disabled"} title="${escapeHtml(outputFolder || "无本地产出路径")}">📁 打开产出文件夹</button><button type="button" class="ghost small danger-text" data-delete-run="${runIdAttr}">删除对话</button><a class="button ghost small" href="#flow-${progress.current}">${escapeHtml(progress.action.replace(/ ↓$/, " →"))}</a></div></header><div class="task-action-feedback" data-output-feedback hidden></div><div class="summary-strip">${summaryTiles([["步骤已提交", `${steps.COMMITTED || 0} / ${total}`], ["风险", plan.risk_level || "—"], ["交付", deliveryLabel(WORKFLOW.delivery)]])}</div>${outputFolder ? `<p class="muted task-output-path">产出目录：<code>${escapeHtml(outputLoc.file || outputFolder)}</code></p>` : ""}<details class="secondary-details"><summary>原始验收与任务标识</summary><p><code>${runIdAttr}</code></p>${renderDocument(goal.acceptance_criteria || [])}</details></section>`);
   if (changed && wasOpen) host.querySelector("details").open = true;
   renderWorkflowThread();
 }
@@ -3047,7 +3138,8 @@ function renderWorkflowHistory() {
   stableHtml(host, runs.map((run) => {
     const title = run.objective || run.goal_id || run.run_id;
     const active = run.run_id === MODULE_RUN.id;
-    return `<a class="history-item" href="/execution/${encodeURIComponent(run.run_id)}#flow-task"${active ? ' aria-current="page"' : ""} title="${escapeHtml(title)}"><i class="history-dot ${taskCategory(run)}" aria-hidden="true"></i><span><strong>${escapeHtml(title)}</strong><small>${escapeHtml(runStateLabel(run.status))} · ${escapeHtml(timeAgo(run.updated_at || run.created_at))}</small></span></a>`;
+    const rid = escapeHtml(run.run_id);
+    return `<div class="history-row"><a class="history-item" href="/execution/${encodeURIComponent(run.run_id)}#flow-task"${active ? ' aria-current="page"' : ""} title="${escapeHtml(title)}"><i class="history-dot ${taskCategory(run)}" aria-hidden="true"></i><span><strong>${escapeHtml(title)}</strong><small>${escapeHtml(runStateLabel(run.status))} · ${escapeHtml(timeAgo(run.updated_at || run.created_at))}</small></span></a><button type="button" class="history-delete-btn" data-delete-run="${rid}" aria-label="删除任务对话" title="删除此任务对话">×</button></div>`;
   }).join("") || `<p class="history-empty muted">${WORKFLOW.runs.length ? "未找到匹配任务" : "暂无历史任务"}</p>`);
 }
 
@@ -3138,6 +3230,26 @@ async function initWorkflow() {
   });
   document.addEventListener("click", (event) => {
     if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button > 0) return;
+    const resubmitBtn = event.target.closest?.("[data-resubmit-run]");
+    if (resubmitBtn?.dataset?.resubmitRun) {
+      event.preventDefault();
+      resubmitWorkflowRun(resubmitBtn.dataset.resubmitRun);
+      return;
+    }
+    const openOutputBtn = event.target.closest?.("[data-open-output]");
+    if (openOutputBtn?.dataset?.openOutput) {
+      event.preventDefault();
+      const card = openOutputBtn.closest?.(".task-overview");
+      const feedbackHost = card ? card.querySelector("[data-output-feedback]") : null;
+      void openRunOutputFolder(openOutputBtn.dataset.openOutput, feedbackHost);
+      return;
+    }
+    const deleteBtn = event.target.closest?.("[data-delete-run]");
+    if (deleteBtn?.dataset?.deleteRun) {
+      event.preventDefault();
+      void deleteWorkflowRun(deleteBtn.dataset.deleteRun);
+      return;
+    }
     const link = event.target.closest("a[href]"); if (!link || link.hasAttribute("download") || link.target === "_blank") return;
     if (INTAKE.pending && link.classList.contains("history-item")) { event.preventDefault(); return; }
     const url = new URL(link.href, window.location.href);

@@ -87,6 +87,7 @@ _QUESTIONER_SYSTEM = """\
 5. 用仓库信息。WRITABLE_CANDIDATES 里列出的文件才可以出现在选项里，不要编造路径。
 6. 最安全、最可能的答案放第一个。
 7. why 用中文说清这一题在决定什么。输出语言跟随任务描述的语言。
+8. 如果 target_paths 题提供了多个可选路径，test_command 选项不得把验收路径写死为与所选路径冲突的其它目录。
 
 只输出 JSON，别的什么都不要，不要代码围栏：
 {"questions":[{"id":"q1","field":"target_paths",
@@ -187,6 +188,170 @@ def boundary_question(
         why=why,
         options=tuple(options[:MAX_OPTIONS]),
     )
+
+
+def control_plane_questions(facts: RepoFacts, objective: str = "") -> list[IntakeQuestion]:
+    """Deterministic control-plane clarifying questions when an operator explicitly opts out of
+    model questioning (or when no model is reachable).
+
+    Never disguised as model output: callers must label the session `model='control-plane-fallback'`
+    and disclose that only read-only repository facts were used.
+    """
+    questions: list[IntakeQuestion] = []
+    boundary = boundary_question(facts, objective)
+    if boundary is not None:
+        questions.append(boundary)
+
+    if facts.test_commands:
+        test_opts: list[IntakeOption] = []
+        seen_cmds: set[str] = set()
+        for idx, tc in enumerate(facts.test_commands):
+            cmd = tc.command.strip()
+            if not cmd or cmd in seen_cmds:
+                continue
+            seen_cmds.add(cmd)
+            test_opts.append(
+                IntakeOption(
+                    id=f"test-{idx + 1}",
+                    label=cmd,
+                    effect=f"控制面探测到的验收命令（{tc.why}）",
+                    value=cmd,
+                )
+            )
+            if len(test_opts) >= MAX_OPTIONS:
+                break
+        if len(test_opts) == 1:
+            test_opts.append(
+                IntakeOption(
+                    id="test-pytest-q",
+                    label="python3 -m pytest -q",
+                    effect="运行标准 Python pytest 回归检查",
+                    value="python3 -m pytest -q",
+                )
+            )
+        if len(test_opts) >= 2:
+            questions.append(
+                IntakeQuestion(
+                    id="cp-test-command",
+                    field="test_command",
+                    question="用哪条命令验证这次改动？",
+                    why="Tier-1 确定性门禁必须执行可验证命令；你可以点选或在下方自定义。",
+                    options=tuple(test_opts[:MAX_OPTIONS]),
+                )
+            )
+
+    questions.append(
+        IntakeQuestion(
+            id="cp-risk-level",
+            field="risk_level",
+            question="这次任务的风险等级是？",
+            why="决定审批与复核要求；高风险/关键任务会要求签批或独立交付复核。",
+            options=(
+                IntakeOption(
+                    id="risk-normal",
+                    label="normal（常规开发改动）",
+                    effect="执行标准边界与门禁检查",
+                    value="normal",
+                ),
+                IntakeOption(
+                    id="risk-low",
+                    label="low（低风险小修/文档）",
+                    effect="低风险改动，仍须通过 Tier-1 确定性门禁",
+                    value="low",
+                ),
+                IntakeOption(
+                    id="risk-high",
+                    label="high（高风险核心逻辑）",
+                    effect="要求规格签批并默认启用独立交付复核",
+                    value="high",
+                ),
+            ),
+        )
+    )
+    return questions
+
+
+def reconcile_test_command_paths(
+    test_command: str,
+    target_paths: list[str] | tuple[str, ...],
+    *,
+    repo_path: str | Path = "",
+    candidate_path_options: list[str] | tuple[str, ...] = (),
+) -> tuple[str, list[str]]:
+    """Align stale file paths in `test_command` with the user's chosen `target_paths`.
+
+    During intake, `ModelQuestioner` proposes all questions in a single batch before the human
+    picks an option on `target_paths`. If Q1 offers `snake.html`, `docs/snake.html`, and
+    `game/snake.html`, Q2 frequently hardcodes `snake.html` in its verification script — creating
+    an impossible spec when the human selects `game/snake.html`.
+
+    Rewrites ONLY when:
+    1. `target_paths` names an unambiguous concrete file for that basename (no globs/dirs);
+    2. the referenced path in `test_command` is not allowed by `target_paths`, does not already
+       exist in `repo_path`, and matches either an unselected Q1 path option or the bare basename
+       of the chosen target file.
+    """
+    if not test_command or not target_paths:
+        return test_command, []
+
+    normalized_targets = [p.replace("\\", "/").strip().lstrip("./") for p in target_paths if p]
+    target_set = set(normalized_targets)
+    concrete_by_name: dict[str, list[str]] = {}
+    for path in normalized_targets:
+        if path.endswith("/") or any(ch in path for ch in "*?["):
+            continue
+        name = path.rsplit("/", 1)[-1]
+        if name:
+            concrete_by_name.setdefault(name, []).append(path)
+
+    repo = Path(repo_path) if repo_path else None
+    options_norm = [
+        p.replace("\\", "/").strip().lstrip("./")
+        for p in candidate_path_options
+        if isinstance(p, str) and p.strip()
+    ]
+
+    updated = test_command
+    notes: list[str] = []
+    for basename, matches in concrete_by_name.items():
+        if len(matches) != 1:
+            continue
+        chosen = matches[0]
+        stale_candidates: list[str] = []
+        for opt in options_norm:
+            if opt != chosen and opt not in target_set and opt.rsplit("/", 1)[-1] == basename:
+                stale_candidates.append(opt)
+        if chosen != basename and basename not in target_set:
+            stale_candidates.append(basename)
+        # Prefer longer paths first (e.g. `docs/snake.html` before `snake.html`).
+        seen_stale: set[str] = set()
+        for stale in sorted(stale_candidates, key=len, reverse=True):
+            if stale in seen_stale:
+                continue
+            seen_stale.add(stale)
+            if repo is not None and (repo / stale).exists():
+                continue
+            pattern = re.compile(
+                r"(?<![A-Za-z0-9_./\\-])" + re.escape(stale) + r"(?![A-Za-z0-9_./\\-])"
+            )
+            if pattern.search(updated):
+                updated = pattern.sub(lambda _m, dst=chosen: dst, updated)
+                notes.append(f"test_command 路径已与所选可写范围对齐：{stale} -> {chosen}")
+    return updated, notes
+
+
+def _candidate_target_options(session: IntakeSession) -> list[str]:
+    found: list[str] = []
+    for question in session.questions:
+        if question.field != "target_paths":
+            continue
+        for option in question.options:
+            val = option.value
+            if isinstance(val, list):
+                found.extend(str(item) for item in val if isinstance(item, str))
+            elif isinstance(val, str):
+                found.append(val)
+    return found
 
 
 def _named_path(objective: str, paths: list[str]) -> str:
@@ -431,7 +596,14 @@ class IntakeService:
 
     # ------------------------------------------------------------------ start
 
-    def start(self, repo_path: str, objective: str, *, goal_id: str = "") -> IntakeOutcome:
+    def start(
+        self,
+        repo_path: str,
+        objective: str,
+        *,
+        goal_id: str = "",
+        allow_control_plane_fallback: bool = False,
+    ) -> IntakeOutcome:
         objective = objective.strip()
         if not objective:
             raise DaedalusError("提任务需要一个目标描述")
@@ -447,18 +619,34 @@ class IntakeService:
                 "隔离与提交，请选择或先初始化一个仓库。"
             )
 
+        model_name = "?"
+        model_error = ""
         try:
             questioner = self.questioner_factory()
-        except DaedalusError as error:
-            # The most likely cause by far is that no model is configured at all, and the raw
-            # message ("no model provider configured for role 'planner'") does not tell an
-            # operator that the console has a panel for exactly this.
-            raise IntakeModelUnavailable(
-                f"没有可用的模型：{error}。打开提任务页下方的「模型」面板填一个接口"
-                "（填完先点「先测一下」），或者写进 daedalus.toml 的 [model.*] 段。"
-                "提任务必须由模型出题，没有模型时无法进行。"
-            ) from error
-        questions, rejections = questioner.propose(objective, facts)
+            model_name = f"{getattr(questioner.client, 'model', '?')}"
+            questions, rejections = questioner.propose(objective, facts)
+        except (SecretInPayload, IntakeQuestionsRejected):
+            # Credential detection and rejected questions MUST always fail closed, even when
+            # an operator explicitly opted into offline control-plane fallback.
+            raise
+        except (DaedalusError, IntakeModelUnavailable) as error:
+            if not allow_control_plane_fallback:
+                if isinstance(error, IntakeModelUnavailable):
+                    raise
+                # The most likely cause by far is that no model is configured at all, and the raw
+                # message ("no model provider configured for role 'planner'") does not tell an
+                # operator that the console has a panel for exactly this.
+                raise IntakeModelUnavailable(
+                    f"没有可用的模型：{error}。打开提任务页下方的「模型」面板填一个接口"
+                    "（填完先点「先测一下」），或者写进 daedalus.toml 的 [model.*] 段。"
+                    "提任务必须由模型出题，没有模型时无法进行。"
+                ) from error
+            model_name = "control-plane-fallback"
+            model_error = str(getattr(error, "message", error))
+            questions = control_plane_questions(facts, objective)
+            rejections = [
+                "已显式启用控制面离线表单模式（未使用模型出题）：以下问题仅基于只读仓库扫描生成。"
+            ]
         # The boundary is the one field the control plane will not inherit from a default. If
         # the model did not ask about it, a question built from the scan is added and flagged,
         # so the console can say who asked it.
@@ -477,7 +665,7 @@ class IntakeService:
             intake_id=new_id("intake"),
             repo_path=facts.path,
             objective=objective,
-            model=f"{getattr(questioner.client, 'model', '?')}",
+            model=model_name,
             questions=questions,
             rejections=rejections,
             status="QUESTIONING" if questions else "DERIVED",
@@ -495,7 +683,7 @@ class IntakeService:
                 "rejections": list(rejections),
             },
         )
-        return IntakeOutcome(session=session, facts=facts)
+        return IntakeOutcome(session=session, facts=facts, model_error=model_error)
 
     # ------------------------------------------------------------------ answer
 
@@ -589,7 +777,13 @@ class IntakeService:
         values = {answer.field: answer.value for answer in session.answers}
 
         target_paths = values.get("target_paths") or base.get("target_paths") or []
-        test_command = values.get("test_command") or base.get("test_command") or ""
+        raw_test_command = values.get("test_command") or base.get("test_command") or ""
+        test_command, _path_notes = reconcile_test_command_paths(
+            str(raw_test_command),
+            list(target_paths),
+            repo_path=session.repo_path,
+            candidate_path_options=_candidate_target_options(session),
+        )
         risk = values.get("risk_level") or base.get("risk_level") or RiskLevel.NORMAL.value
         network = (
             values.get("network_policy")
@@ -643,6 +837,15 @@ class IntakeService:
         session = self.load(intake_id)
         if session.status in {"FROZEN", "ABANDONED"}:
             raise DaedalusError("已冻结或放弃的需求不能重新规划")
+        values = {answer.field: answer.value for answer in session.answers}
+        raw_targets = values.get("target_paths") or self.base_request.get("target_paths") or []
+        raw_cmd = values.get("test_command") or self.base_request.get("test_command") or ""
+        _, path_alignment_notes = reconcile_test_command_paths(
+            str(raw_cmd),
+            list(raw_targets),
+            repo_path=session.repo_path,
+            candidate_path_options=_candidate_target_options(session),
+        )
         request = self.request_for(session)
         planner = self.planner_factory()
         if self.reference_context_factory is not None:
@@ -658,9 +861,9 @@ class IntakeService:
             from daedalus.application.requirement_evidence import bind_qualified_bundle
 
             bundle = bind_qualified_bundle(bundle, *qualification)
-        adjustments = tuple(getattr(planner, "last_adjustments", ()) or ())
+        adjustments = tuple((*path_alignment_notes, *(getattr(planner, "last_adjustments", ()) or ())))
         # A content-addressed snapshot is the reviewed contract; freeze must never re-plan.
-        from daedalus.application.service_lifecycle import atomic_json
+        from daedalus.infrastructure.knowledge import atomic_json
         directory = Path(self.store.path).parent / "intake-specs"
         directory.mkdir(parents=True, exist_ok=True)
         assert_outbound_clean(json.dumps(bundle.to_dict()), where="the reviewed planning snapshot")

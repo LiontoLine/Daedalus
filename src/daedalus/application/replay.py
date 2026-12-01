@@ -21,10 +21,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from daedalus.application.fsm_service import StateMachineService
-from daedalus.application.gatekeeper.pipeline import GateOutcome
-from daedalus.domain.canonical import digest_of
 from daedalus.domain.fsm import RunState, StepState
-from daedalus.domain.ids import new_id, utc_now
+from daedalus.domain.ids import new_id
 from daedalus.domain.spec import SpecBundle, node_subject_digest
 from daedalus.errors import IllegalTransition, NotRollbackable, RollbackError
 from daedalus.infrastructure.store.event_store import EventStore
@@ -378,23 +376,6 @@ class ReplayService:
             new_execution_id=new_id("exec"),
             reason=reason,
         )
-
-
-def fingerprint_gate(gate: GateOutcome) -> str:
-    """Digest of a gate outcome, used as the provenance recorded on a cache hit."""
-    return digest_of(
-        {
-            "step_id": gate.step_id,
-            "artifact_digest": gate.artifact_digest,
-            "decision": gate.decision.value,
-            "tier1": [c.to_payload() for c in gate.tier1.checks],
-            "tier2": gate.tier2.decision.value if gate.tier2 else None,
-        }
-    )
-
-
-def now_iso() -> str:
-    return utc_now()
 
 
 def run_repo_path(store: EventStore, run_id: str) -> str:

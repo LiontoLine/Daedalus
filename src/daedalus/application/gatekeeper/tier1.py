@@ -187,6 +187,9 @@ class Tier1Gate:
         advisories.extend(path_decision.advisories)
 
         checks.append(self._check_diff_sanity(diff))
+        blast = self._check_blast_radius(diff)
+        if blast is not None:
+            checks.append(blast)
         checks.append(self._check_dependency_pairing(diff.files))
         dependency_check = self._check_dependency_integrity(sandbox, diff.files)
         checks.append(dependency_check)
@@ -256,6 +259,46 @@ class Tier1Gate:
                 "deletions": diff.deletions,
             },
         )
+
+    def _check_blast_radius(self, diff: Any) -> CheckResult | None:
+        """Enforce optional diff-size ceilings to prevent simple tasks from silently rewriting wide areas."""
+        max_files = self.boundary.max_files_changed
+        max_del = self.boundary.max_lines_deleted
+        max_lines = self.boundary.max_diff_lines
+        if max_files <= 0 and max_del <= 0 and max_lines <= 0:
+            return None
+        file_count = len(diff.files)
+        deletions = int(diff.deletions)
+        total_lines = int(diff.insertions) + deletions
+        breaches: list[str] = []
+        if max_files > 0 and file_count > max_files:
+            breaches.append(f"changed {file_count} files > max_files_changed ({max_files})")
+        if max_del > 0 and deletions > max_del:
+            breaches.append(f"deleted {deletions} lines > max_lines_deleted ({max_del})")
+        if max_lines > 0 and total_lines > max_lines:
+            breaches.append(f"diff touched {total_lines} lines > max_diff_lines ({max_lines})")
+        evidence = {
+            "files_changed": file_count,
+            "deletions": deletions,
+            "total_lines": total_lines,
+            "limits": {
+                "max_files_changed": max_files,
+                "max_lines_deleted": max_del,
+                "max_diff_lines": max_lines,
+            },
+        }
+        if breaches:
+            return CheckResult(
+                name="02b_blast_radius",
+                passed=False,
+                detail=(
+                    "change exceeds SPEC-03 blast-radius ceiling ("
+                    + "; ".join(breaches)
+                    + "); keep edits minimal or widen the boundary explicitly"
+                ),
+                evidence=evidence,
+            )
+        return CheckResult(name="02b_blast_radius", passed=True, detail="", evidence=evidence)
 
     def _check_dependency_integrity(self, sandbox: GitSandbox, files: Sequence[str]) -> CheckResult:
         from daedalus.application.dependencies import validate_dependencies, DependencyError
@@ -474,8 +517,13 @@ class Tier1Gate:
 
         if is_behavior(criterion):
             return execute_criterion(
-                sandbox, criterion, self.boundary, self.goal.objective, run=self._run,
-                driver_name=self.driver.name if self.driver is not None else "")
+                sandbox,
+                criterion,
+                self.boundary,
+                self.goal.objective,
+                run=self._run,
+                driver_name=self.driver.name if self.driver is not None else "",
+            )
         return self._run_criterion(sandbox, criterion), {}
 
     def _check_acceptance(

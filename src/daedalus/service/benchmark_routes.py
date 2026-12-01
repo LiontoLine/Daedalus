@@ -13,8 +13,8 @@ from pydantic import BaseModel, Field
 from daedalus.application.benchmark import run_comparison
 from daedalus.application.benchmark_cases import MODEL_CASES
 from daedalus.domain.ids import new_id, utc_now
-from daedalus.errors import DaedalusError
 from daedalus.infrastructure.knowledge import atomic_json
+from daedalus.service.job_dispatch import submit_job_receipt
 
 
 class ComparisonRequest(BaseModel):
@@ -52,9 +52,6 @@ def benchmark_router(state):
             "scope": "three small fixed-task model pairs; not a product leaderboard",
             "timeout_sec": getattr(client, "timeout_sec", 120),
         }
-        atomic_json(directory / "job.json", receipt)
-        response = dict(receipt)
-
         def execute():
             receipt.update(status="RUNNING", started_at=utc_now())
             atomic_json(directory / "job.json", receipt)
@@ -75,13 +72,7 @@ def benchmark_router(state):
             atomic_json(directory / "job.json", receipt)
             return SimpleNamespace(status=receipt["status"])
 
-        try:
-            state.dispatcher.submit(job_id, str(directory), execute)
-        except DaedalusError:
-            receipt.update(status="ADMISSION_FAILED", finished_at=utc_now())
-            atomic_json(directory / "job.json", receipt)
-            raise
-        return response
+        return submit_job_receipt(state.dispatcher, job_id, directory, receipt, execute)
 
     @router.get("/api/comparisons/{job_id}")
     def view(job_id: str):

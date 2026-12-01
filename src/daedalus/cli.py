@@ -107,6 +107,45 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="freeze the spec and validate it against the boundary without executing steps",
     )
+    run.add_argument(
+        "--isolation",
+        default="auto",
+        choices=["auto", "auto-strict", "host-process", "seatbelt", "container"],
+        help="sandbox isolation policy (auto-strict refuses host-process fallback)",
+    )
+    run.add_argument(
+        "--max-files-changed",
+        type=int,
+        default=0,
+        help="optional Tier-1 blast-radius ceiling on modified file count (0 disables)",
+    )
+    run.add_argument(
+        "--max-lines-deleted",
+        type=int,
+        default=0,
+        help="optional Tier-1 blast-radius ceiling on deleted lines (0 disables)",
+    )
+
+    quick = sub.add_parser(
+        "do",
+        help="zero-ceremony safe task entry: auto-detect repo, scope, tests, and blast-radius guard",
+    )
+    quick.add_argument("goal", help="what to change, in one sentence")
+    quick.add_argument("--repo", default=".", help="repository path (default: current directory)")
+    quick.add_argument("--path", action="append", default=[], help="explicit writable path(s); auto-inferred if omitted")
+    quick.add_argument("--test-command", default="", help="acceptance command; auto-detected from repo if omitted")
+    quick.add_argument("--workspace", default="", help="workspace directory (default: <repo>/.daedalus or temp)")
+    quick.add_argument("--model", default="", help="OpenAI-compatible model name")
+    quick.add_argument("--base-url", default="https://api.openai.com/v1")
+    quick.add_argument("--review", action="store_true", help="enable Tier-2 semantic review")
+    quick.add_argument("--risk", default="normal", choices=[level.value for level in RiskLevel])
+    quick.add_argument("--max-attempts", type=int, default=3)
+    quick.add_argument("--max-parallel", type=int, default=2)
+    quick.add_argument("--max-files-changed", type=int, default=5, help="blast-radius file limit (default: 5, 0 disables)")
+    quick.add_argument("--max-lines-deleted", type=int, default=200, help="blast-radius deletion limit (default: 200, 0 disables)")
+    quick.add_argument("--strict-isolation", action="store_true", help="require container or seatbelt (refuse host-process)")
+    quick.add_argument("--staging-branch", default="", help="deliver to a safe staging branch instead of mutating HEAD branch")
+    quick.add_argument("--plan-only", action="store_true", help="preview frozen spec and safety settings without executing")
 
     specs = sub.add_parser("specs", help="list the frozen specs in the registry")
     specs.add_argument("--workspace", required=True)
@@ -475,6 +514,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             or not _git(repo, ["rev-parse", "--verify", target_ref], check=False).ok):
         raise DaedalusError("run requires a checked-out branch with at least one commit")
     target_branch = target_ref.removeprefix("refs/heads/")
+    staging_branch = (getattr(args, "staging_branch", "") or "").strip()
+    if staging_branch:
+        target_branch = staging_branch
 
     risk = RiskLevel(args.risk)
     request = PlanRequest(
@@ -535,6 +577,20 @@ def cmd_run(args: argparse.Namespace) -> int:
         ))
 
     bundle: SpecBundle = planner.plan(request)
+    isolation_choice = getattr(args, "isolation", "auto") or "auto"
+    max_files = max(0, int(getattr(args, "max_files_changed", 0) or 0))
+    max_deleted = max(0, int(getattr(args, "max_lines_deleted", 0) or 0))
+    if isolation_choice != bundle.boundary.isolation or max_files or max_deleted:
+        bundle = replace(
+            bundle,
+            boundary=replace(
+                bundle.boundary,
+                isolation=isolation_choice,
+                max_files_changed=max_files,
+                max_lines_deleted=max_deleted,
+            ),
+        )
+        bundle.validate()
     if qualification is not None:
         from daedalus.application.requirement_evidence import bind_qualified_bundle
 
@@ -1645,9 +1701,88 @@ def cmd_meta(args: argparse.Namespace) -> int:
     return 0
 
 
+def _find_git_root(start: Path) -> Path:
+    current = start.expanduser().resolve()
+    if current.is_file():
+        current = current.parent
+    for candidate in (current, *current.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    raise DaedalusError(f"{start} is not inside a Git repository")
+
+
+def cmd_do(args: argparse.Namespace) -> int:
+    """Zero-ceremony safe entry point that auto-detects repo, scope, tests, and applies guardrails."""
+    from daedalus.application.intake import _named_path
+    from daedalus.infrastructure.repo_scan import rank_candidates, scan
+
+    repo = _find_git_root(Path(args.repo))
+    facts = scan(str(repo))
+    paths = list(args.path or [])
+    if not paths:
+        candidates = [c.path for c in facts.target_candidates]
+        named = _named_path(args.goal, candidates)
+        if named:
+            paths = [named]
+        else:
+            ranked = [c.path for c in rank_candidates(facts, args.goal) if c.path not in facts.test_files]
+            if not ranked:
+                ranked = list(facts.source_files)
+            paths = ranked[:6]
+        if not paths:
+            raise DaedalusError("could not auto-detect writable source files; specify --path explicitly")
+
+    test_command = (args.test_command or "").strip()
+    if not test_command:
+        if facts.test_commands:
+            test_command = facts.test_commands[0].command
+        else:
+            raise DaedalusError("could not auto-detect a test command; specify --test-command explicitly")
+
+    staging_branch = (args.staging_branch or "").strip()
+    if staging_branch:
+        head_commit = _git(repo, ["rev-parse", "HEAD"], check=True).stdout.strip()
+        if not _git(repo, ["rev-parse", "--verify", f"refs/heads/{staging_branch}"], check=False).ok:
+            _git(repo, ["branch", staging_branch, head_commit], check=True)
+
+    run_args = argparse.Namespace(
+        repo=str(repo),
+        goal=args.goal,
+        goal_id="GOAL-QUICK",
+        path=paths,
+        test_command=test_command,
+        requirement_check_id="",
+        require_behavior_paths=False,
+        workspace=args.workspace,
+        model=args.model,
+        base_url=args.base_url,
+        review=args.review,
+        risk=args.risk,
+        max_attempts=args.max_attempts,
+        max_parallel=args.max_parallel,
+        spec_signature="",
+        approve_spec_by="",
+        plan_only=args.plan_only,
+        isolation="auto-strict" if args.strict_isolation else "auto",
+        max_files_changed=args.max_files_changed,
+        max_lines_deleted=args.max_lines_deleted,
+        staging_branch=staging_branch,
+    )
+    print(f"[daedalus do] repo={repo.name} paths={paths} test={test_command!r}")
+    if args.max_files_changed or args.max_lines_deleted:
+        print(
+            f"[daedalus do] blast-radius guard: max_files={args.max_files_changed}, "
+            f"max_lines_deleted={args.max_lines_deleted}"
+        )
+    if staging_branch:
+        print(f"[daedalus do] safe delivery target: staging branch {staging_branch!r}")
+    return cmd_run(run_args)
+
+
 DISPATCH = {
     "demo": cmd_demo,
     "run": cmd_run,
+    "do": cmd_do,
     "specs": cmd_specs,
     "status": cmd_status,
     "timeline": cmd_timeline,

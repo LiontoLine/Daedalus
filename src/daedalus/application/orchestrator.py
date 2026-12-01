@@ -37,6 +37,7 @@ from typing import Any
 
 from daedalus.application.approvals import ApprovalService, execution_authorization_required
 from daedalus.application.artifact_cache import ArtifactCache, ReuseKey, reuse_key_for
+from daedalus.application.budget_policy import attempt_cap_for, should_allow_retry
 from daedalus.application.execution_log import execution_log_ref
 from daedalus.application.coding_worker import (
     safe_engineering_diagnosis,
@@ -275,6 +276,13 @@ class RunOrchestrator:
 
     # New service/CLI tasks opt in; historical callers retain their frozen execution contract.
     goal_audit_enabled: bool = False
+    #: When True (with goal_audit_enabled on LOW/NORMAL risk), rebasing onto sibling commits
+    #: that are strictly disjoint in both file paths and Python AST imports re-runs full Tier-1
+    #: on the rebased tree while deferring redundant per-step Tier-2 review to final Goal Audit.
+    fast_disjoint_rebase_review: bool = False
+    #: When True (or enabled via node.extra["budget_policy"]["progress_gated_retry"]),
+    #: Attempt >= 2 retries require verifiable positive progress and decaying attempt caps.
+    progress_gated_retry: bool = False
     independent_validation_levels: tuple[str, ...] = ()
     _independent_approved_commit: str = field(default="", init=False, repr=False)
     _independent_validation_id: str = field(default="", init=False, repr=False)
@@ -1033,10 +1041,6 @@ class RunOrchestrator:
         return SpecApprovalService(store=self.store, identity=self.identity)
 
     # ------------------------------------------------------------ park / resume
-    def _run_status(self) -> str:
-        run = self.store.get_run(self.run_id)
-        return str(run["status"]) if run else ""
-
     def _escalated_step_ids(self) -> list[str]:
         return [
             str(row["step_id"])
@@ -1503,10 +1507,13 @@ class RunOrchestrator:
 
     def _execute_worker(self, prepared: "_PreparedStep") -> "_StepExecution":
         started = time.monotonic()
+        step_cap = self._attempt_step_cap(prepared.node.node_id, prepared.attempt)
         try:
             # Bound inside the thread so a concurrently running step's lines are not mixed
             # with this one's, and reset on exit so a reused pool thread starts clean.
-            with self.budget.step_scope(prepared.step_id, prepared.attempt), log_context(
+            with self.budget.step_scope(
+                prepared.step_id, prepared.attempt, max_tokens=step_cap,
+            ), log_context(
                 step_id=prepared.step_id, worker_id=self.worker_id, phase="worker"
             ):
                 worker_result = self.worker.implement(prepared.sandbox, prepared.context)
@@ -1776,7 +1783,8 @@ class RunOrchestrator:
         scheduler: Scheduler,
     ) -> StepOutcome:
         prepared = execution.prepared
-        with self.budget.step_scope(prepared.step_id, prepared.attempt):
+        step_cap = self._attempt_step_cap(prepared.node.node_id, prepared.attempt)
+        with self.budget.step_scope(prepared.step_id, prepared.attempt, max_tokens=step_cap):
             return self._finish_step_in_scope(execution, pool=pool, scheduler=scheduler)
 
     def _finish_step_in_scope(
@@ -2319,6 +2327,7 @@ class RunOrchestrator:
         exactly the "cache the wrong thing" failure that Spec §13.2 warns about.
         """
         upstream = pool.integration_head()
+        old_base = sandbox.base_commit
         self._note_rebase_required(step_id, node.node_id, sandbox.head(), upstream)
 
         ok, detail = sandbox.rebase_onto(upstream)
@@ -2353,12 +2362,33 @@ class RunOrchestrator:
         )
         rebase_artifact_digest = self.fsm.record_artifact(rebase_artifact)
         rebase_artifact = replace(rebase_artifact, artifact_digest=rebase_artifact_digest)
+
+        defer_tier2 = False
+        if (
+            self.fast_disjoint_rebase_review
+            and self.goal_audit_enabled
+            and self.bundle.goal.risk_level.value in {"low", "normal"}
+            and gate.tier2 is not None
+            and gate.tier2.decision is GateDecision.APPROVE
+            and not gate.tier2.fail_closed
+        ):
+            orig = self.store.get_artifact(artifact_digest)
+            if (
+                orig is not None
+                and str(orig["patch_digest"] or "") == rebase_artifact.patch_digest
+                and is_disjoint_rebase(
+                    self.repo_path, old_base, upstream, rebase_artifact.changed_files, sandbox
+                )
+            ):
+                defer_tier2 = True
+
         regate = self._gate(
             node=node,
             artifact=rebase_artifact,
             sandbox=sandbox,
             execution_log=f"re-gate after rebase onto {upstream[:12]}",
             elapsed_sec=duration_ms / 1000.0,
+            defer_tier2=defer_tier2,
         )
         self._record_gate(regate, artifact_digest=rebase_artifact_digest)
         self.store.record_metric(
@@ -2367,8 +2397,19 @@ class RunOrchestrator:
             unit="count",
             run_id=self.run_id,
             step_id=step_id,
-            labels={"tier1": regate.tier1.decision.value},
+            labels={
+                "tier1": regate.tier1.decision.value,
+                "disjoint_tier2_deferred": str(defer_tier2).lower(),
+            },
         )
+        if defer_tier2:
+            self.store.record_metric(
+                name="regate_tier2_skipped_disjoint",
+                value=1,
+                unit="count",
+                run_id=self.run_id,
+                step_id=step_id,
+            )
 
         if not regate.tier1.passed:
             self._rebase_failure = self._fail_tier1(
@@ -2578,6 +2619,7 @@ class RunOrchestrator:
         worker_metadata: dict | None = None,
     ) -> StepOutcome:
         # Preserve evidence before reverting, so rejected code cannot leak into a retry.
+        candidate_tree = sandbox.tree_digest() if sandbox is not None else ""
         if sandbox is not None:
             self._record_failed_candidate(
                 step_id, sandbox, reason, detail, non_retryable,
@@ -2591,6 +2633,31 @@ class RunOrchestrator:
             sandbox.reset_hard()
 
         retryable = (not non_retryable) and attempt < self._max_attempts(step_id)
+        retry_block_reason = ""
+        if retryable:
+            policy = self._step_budget_policy(node_id)
+            gated = bool(
+                self.progress_gated_retry
+                or (isinstance(policy, dict) and policy.get("progress_gated_retry"))
+            )
+            if gated:
+                prior_failures, current_failure = self._failure_progress_records(
+                    node_id, attempt,
+                    candidate_tree=candidate_tree,
+                    gate_outcomes=gate_outcomes,
+                    worker_metadata=worker_metadata,
+                )
+                allowed, gate_reason = should_allow_retry(
+                    attempt=attempt,
+                    max_attempts=self._max_attempts(step_id),
+                    error_code=error_code,
+                    prior_failures=prior_failures,
+                    current_failure=current_failure,
+                    progress_gated=True,
+                )
+                if not allowed:
+                    retryable = False
+                    retry_block_reason = gate_reason
         if retryable and self.goal_audit_enabled:
             from daedalus.application.branch_repair import repair_branch_count
             from daedalus.application.goal_audit import MAX_GOAL_STAGES
@@ -2616,6 +2683,7 @@ class RunOrchestrator:
                     "recoverable": retryable,
                     "branch_retryable": not non_retryable,
                     "error_code": error_code,
+                    **({"retry_block_reason": retry_block_reason} if retry_block_reason else {}),
                 },
                 correlation_id=self.correlation_id,
             )
@@ -2695,6 +2763,107 @@ class RunOrchestrator:
     def _max_attempts(self, step_id: str) -> int:
         row = self.store.get_step(step_id)
         return int(row["max_attempts"]) if row else 3
+
+    def _step_budget_policy(self, node_id: str) -> dict | None:
+        try:
+            node = self.bundle.plan.node(node_id)
+        except KeyError:
+            return None
+        policy = node.extra.get("budget_policy") if isinstance(node.extra, dict) else None
+        return policy if isinstance(policy, dict) else None
+
+    def _attempt_step_cap(self, node_id: str, attempt: int) -> int:
+        policy = self._step_budget_policy(node_id)
+        return attempt_cap_for(policy, attempt, self.budget.max_tokens_per_step)
+
+    def _failure_progress_records(
+        self,
+        node_id: str,
+        attempt: int,
+        *,
+        candidate_tree: str,
+        gate_outcomes: dict[str, bool] | None,
+        worker_metadata: dict | None,
+    ) -> tuple[list[dict], dict]:
+        """Collect per-attempt pass/fail criterion counts for progress-gated retry decisions."""
+        def _extract(
+            *,
+            tree: str,
+            outcomes: dict[str, bool] | None,
+            criteria_rows: list[dict] | None = None,
+            evidence: dict | None = None,
+        ) -> dict:
+            passed: set[str] = set()
+            failed: set[str] = set()
+            if isinstance(outcomes, dict):
+                for cid, ok in outcomes.items():
+                    if ok is True:
+                        passed.add(str(cid))
+                    elif ok is False:
+                        failed.add(str(cid))
+            for row in criteria_rows or ():
+                if isinstance(row, dict) and row.get("criterion_id"):
+                    if row.get("ok") is True:
+                        passed.add(str(row["criterion_id"]))
+                    elif row.get("ok") is False:
+                        failed.add(str(row["criterion_id"]))
+            failed_paths: set[str] = set()
+            receipts = evidence.get("check_receipts", []) if isinstance(evidence, dict) else []
+            for row in receipts if isinstance(receipts, list) else ():
+                if not isinstance(row, dict):
+                    continue
+                bpe = row.get("behavior_path_evidence")
+                if isinstance(bpe, dict) and isinstance(bpe.get("outcomes"), dict):
+                    for pid, met in bpe["outcomes"].items():
+                        if met is False:
+                            failed_paths.add(str(pid))
+            return {
+                "candidate_tree": tree,
+                "passed_criteria": sorted(passed),
+                "failed_criteria": sorted(failed),
+                "failed_behavior_paths": sorted(failed_paths),
+            }
+
+        prior: list[dict] = []
+        by_attempt: dict[int, dict] = {}
+        for event in self.store.events_for_execution(self.execution_id):
+            if event.event_type != "TrunkNodeFailed":
+                continue
+            payload = event.payload
+            if payload.get("node_id") != node_id:
+                continue
+            ev_attempt = int(payload.get("attempt", 0))
+            if ev_attempt <= 0 or ev_attempt >= attempt:
+                continue
+            rec = _extract(
+                tree=str(payload.get("candidate_tree") or ""),
+                outcomes=payload.get("gate_outcomes"),
+                criteria_rows=payload.get("criteria"),
+                evidence=payload.get("worker_evidence"),
+            )
+            existing = by_attempt.get(ev_attempt)
+            if existing is None:
+                by_attempt[ev_attempt] = rec
+            else:
+                existing["passed_criteria"] = sorted(
+                    set(existing["passed_criteria"]) | set(rec["passed_criteria"])
+                )
+                existing["failed_criteria"] = sorted(
+                    set(existing["failed_criteria"]) | set(rec["failed_criteria"])
+                )
+                existing["failed_behavior_paths"] = sorted(
+                    set(existing["failed_behavior_paths"]) | set(rec["failed_behavior_paths"])
+                )
+                if rec["candidate_tree"] and not existing["candidate_tree"]:
+                    existing["candidate_tree"] = rec["candidate_tree"]
+        for key in sorted(by_attempt):
+            prior.append(by_attempt[key])
+        current = _extract(
+            tree=candidate_tree,
+            outcomes=gate_outcomes,
+            evidence=worker_metadata,
+        )
+        return prior, current
 
     # --------------------------------------------------------------- artifacts
     def _worker_metadata(self, result: WorkerResult) -> dict:
@@ -3148,9 +3317,10 @@ class RunOrchestrator:
         sandbox: GitSandbox,
         execution_log: str,
         elapsed_sec: float,
+        defer_tier2: bool = False,
     ) -> GateOutcome:
         """Run the two-tier gate against one worktree, bound to the frozen spec digest."""
-        gatekeeper = self._get_gatekeeper(node)
+        gatekeeper = self._get_gatekeeper(node, defer_tier2=defer_tier2)
         started = time.monotonic()
         outcome = gatekeeper.gate(
             artifact=artifact,
@@ -3194,7 +3364,7 @@ class RunOrchestrator:
                 boundary = expected
         return boundary
 
-    def _get_gatekeeper(self, node: Any) -> Gatekeeper:
+    def _get_gatekeeper(self, node: Any, *, defer_tier2: bool = False) -> Gatekeeper:
         if self.tier2 is not None and hasattr(self.tier2.reviewer, "budget"):
             self.tier2.reviewer.budget = self.budget
         row = self.store.get_step(f"{self.run_id}:{node.node_id}")
@@ -3233,7 +3403,7 @@ class RunOrchestrator:
         )
         return Gatekeeper(
             tier1=tier1,
-            tier2=self.tier2,
+            tier2=None if defer_tier2 else self.tier2,
             risk_level=self.bundle.goal.risk_level.value,
             manual_review_levels=frozenset({"critical"}),
         )
@@ -3395,6 +3565,133 @@ class RunOrchestrator:
             }
         )
         self._touch_worker(status="IDLE")
+
+
+# ---------------------------------------------------------------------------
+# Disjoint rebase analysis
+# ---------------------------------------------------------------------------
+
+
+def _module_tokens(path: str) -> set[str]:
+    """Conservative set of module/stem names a file path could be imported as."""
+    clean = path.replace("\\", "/").strip("/")
+    if not clean.endswith(".py"):
+        return set()
+    no_ext = clean[:-3]
+    parts = [part for part in no_ext.split("/") if part and part != "__init__"]
+    tokens: set[str] = set()
+    if parts:
+        tokens.add(parts[-1])
+        tokens.add(".".join(parts))
+        if parts[0] == "src" and len(parts) > 1:
+            tokens.add(".".join(parts[1:]))
+    return tokens
+
+
+def _imported_symbols(source: str) -> set[str] | None:
+    """Return imported module/symbol names from Python source, or None on syntax failure."""
+    import ast
+
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, RecursionError):
+        return None
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name)
+                imported.update(alias.name.split("."))
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                imported.add(node.module)
+                imported.update(node.module.split("."))
+            for alias in node.names:
+                if alias.name != "*":
+                    imported.add(alias.name)
+    return imported
+
+
+def _init_package_prefix(path: str) -> str:
+    """Return directory prefix for an `__init__.py` file, or '' for non-init files."""
+    clean = path.replace("\\", "/").strip("/")
+    if clean == "__init__.py":
+        return ""
+    if clean.endswith("/__init__.py"):
+        return clean[: -len("__init__.py")]
+    return ""
+
+
+def _touches_ancestor_init(init_files: set[str], other_files: set[str]) -> bool:
+    """True if any `__init__.py` in `init_files` is a package ancestor of any file in `other_files`."""
+    for init_path in init_files:
+        clean = init_path.replace("\\", "/").strip("/")
+        if clean == "__init__.py":
+            return True
+        prefix = _init_package_prefix(clean)
+        if prefix and any(other.replace("\\", "/").strip("/").startswith(prefix) for other in other_files):
+            return True
+    return False
+
+
+def is_disjoint_rebase(
+    repo_path: Path,
+    old_base: str,
+    upstream: str,
+    candidate_files: tuple[str, ...],
+    sandbox: GitSandbox,
+) -> bool:
+    """True only when sibling commits share zero files and zero Python AST imports with candidate.
+
+    Conservative by design: any non-Python file overlap, unreadable source, syntax error,
+    ancestor `__init__.py` edit, or matching import stem returns False so full Tier-2 review
+    still runs. Sibling file contents are always read from the `upstream` commit rather than
+    `sandbox` so upstream-only edits, new files, reverse imports, and syntax errors are never missed.
+    """
+    from daedalus.infrastructure.git_sandbox import _git
+
+    if not old_base or not upstream or not candidate_files:
+        return False
+    diff = _git(repo_path, ["diff", "--name-only", old_base, upstream, "--"], check=False)
+    if not diff.ok:
+        return False
+    sibling_files = tuple(line.strip() for line in diff.stdout.splitlines() if line.strip())
+    if not sibling_files:
+        return False
+    candidate_set = set(candidate_files)
+    sibling_set = set(sibling_files)
+    if candidate_set & sibling_set:
+        return False
+    # If either side touches non-Python files (configs/manifests/scripts), stay conservative.
+    if any(not p.endswith(".py") for p in sibling_set | candidate_set):
+        return False
+    # Importing `pkg.mod` executes `pkg/__init__.py`, so ancestor package init edits are coupled.
+    if _touches_ancestor_init(sibling_set, candidate_set) or _touches_ancestor_init(candidate_set, sibling_set):
+        return False
+
+    sibling_tokens = {tok for path in sibling_set for tok in _module_tokens(path)}
+    candidate_tokens = {tok for path in candidate_set for tok in _module_tokens(path)}
+
+    for path in candidate_set:
+        if not sandbox.exists(path):
+            continue
+        imports = _imported_symbols(sandbox.read_file(path))
+        if imports is None or (imports & sibling_tokens):
+            return False
+
+    for path in sibling_set:
+        exists_in_upstream = _git(repo_path, ["cat-file", "-e", f"{upstream}:{path}"], check=False)
+        if not exists_in_upstream.ok:
+            # Sibling deleted this file; candidate imports of its module tokens were checked above.
+            continue
+        show = _git(repo_path, ["show", f"{upstream}:{path}"], check=False)
+        if not show.ok:
+            return False
+        imports = _imported_symbols(show.stdout)
+        if imports is None or (imports & candidate_tokens):
+            return False
+
+    return True
 
 
 # ---------------------------------------------------------------------------

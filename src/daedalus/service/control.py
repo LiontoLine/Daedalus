@@ -16,9 +16,9 @@ import time
 import urllib.request
 from pathlib import Path
 
-from daedalus.application.service_lifecycle import atomic_json
 from daedalus.config import load_settings
 from daedalus.errors import DaedalusError
+from daedalus.infrastructure.knowledge import atomic_json
 
 
 def default_config() -> Path:
